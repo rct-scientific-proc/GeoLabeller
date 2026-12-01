@@ -2,6 +2,23 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.2 (2026-12-01)
+
+GeoLabeller is now licensed under the GNU General Public License,
+version 3 or (at your option) any later version. Versions released
+before this one under the MIT License remain available under that
+license. The license does not apply to what you make with GeoLabeller:
+projects, labels and exports are yours.
+
+Help > About shows the copyright and warranty notice and where the
+source code is, with License... to read the license and Third-Party
+Notices... for the software GeoLabeller bundles, its licenses and its
+source. The installed program carries the license as LICENSE.txt and the
+bundled software's own license texts in a licenses folder beside
+GeoLabeller.exe.
+
+The installer's license page now wraps its text to fit the page.
+
 ## 2.11.1 (2026-11-24)
 
 Fixes to the suggested confidence ratings of 2.11.0.
