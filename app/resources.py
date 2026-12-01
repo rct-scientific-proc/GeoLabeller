@@ -13,6 +13,7 @@ from pathlib import Path
 ICD_NAME = "GeoLabeller-ICD.pdf"
 HOWTO_NAME = "GeoLabeller-HowTo.pdf"
 RELEASE_NOTES_NAME = "RELEASE_NOTES.md"
+NOTICES_NAME = "THIRD-PARTY-NOTICES.md"
 
 
 def install_root() -> Path:
@@ -43,6 +44,18 @@ def icd_path() -> Path:
 def howto_path() -> Path:
     """Where the How-To guide is, if it shipped."""
     return _document_path(HOWTO_NAME)
+
+
+def license_path() -> Path:
+    """Where the GNU General Public License is: at the root of the source,
+    and beside the executable as LICENSE.txt, which Windows will open."""
+    return install_root() / ("LICENSE.txt" if getattr(sys, "frozen", False)
+                             else "LICENSE")
+
+
+def notices_path() -> Path:
+    """Where the notices of the software bundled with this are."""
+    return install_root() / NOTICES_NAME
 
 
 def release_notes_path() -> Path:

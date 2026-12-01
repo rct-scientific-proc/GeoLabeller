@@ -150,6 +150,16 @@ jobs:
           )
           Write-Host "Attaching $($files.Count) file(s):"
           $files | ForEach-Object { Write-Host "  $_" }
+          # Where the source is, beside the installer, as the GNU General
+          # Public License asks of whoever gives out the program (6 d).
+          # --generate-notes puts its own after this.
+          $notes = "GeoLabeller is free software under the GNU General " +
+            "Public License, version 3 or later. The source code of this " +
+            "version is under Assets below; that of the software the " +
+            "installer bundles (PyQt5, Qt and others) is listed in " +
+            "[THIRD-PARTY-NOTICES.md](https://github.com/" +
+            "$($env:GITHUB_REPOSITORY)/blob/$($env:GITHUB_REF_NAME)/" +
+            "THIRD-PARTY-NOTICES.md)."
           # The API answered 503 for twenty minutes during an incident on
           # 2026-08-17 and took two releases with it, after their installers
           # had already been built and attached. The build is the expensive
@@ -159,6 +169,7 @@ jobs:
           for ($attempt = 0; ; $attempt++) {
             gh release create $env:GITHUB_REF_NAME `
               --title "GeoLabeller $($env:GITHUB_REF_NAME)" `
+              --notes $notes `
               --generate-notes `
               $files
             if ($LASTEXITCODE -eq 0) { break }

@@ -64,9 +64,11 @@ WiX UI extension's standard pages:
    that it is replaced; the only options are to go on or cancel. There is no
    side-by-side install: two copies would share the upgrade GUID, which
    Windows Installer reads as one product.
-2. **Licence.** `LICENSE` from the repository root, converted to RTF at build
-   time so there is only one copy of it. Shown once; it has to be accepted to
-   go on.
+2. **Licence.** `LICENSE` (GPL-3.0-or-later since 2.11.2) from the repository
+   root, converted to RTF at build time so there is only one copy of it. Shown
+   once; it has to be accepted to go on. The installed program carries it as
+   `LICENSE.txt`, with `THIRD-PARTY-NOTICES.md` and the bundled packages' own
+   licences in `licenses/` (gathered by `gather_licenses.py`).
 3. **Scope.** Install just for you, or for all users of this machine. Just-me
    is the default and needs no administrator prompt; a standard user is not
    offered the choice. Everyone elevates and installs into Program Files.

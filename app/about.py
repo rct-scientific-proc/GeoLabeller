@@ -10,7 +10,9 @@ two PROJ builds: rasterio's and pyproj's).
 The gathering is plain functions so a test can read the same rows the
 window shows; every lookup falls back to NOT_AVAILABLE rather than raise,
 since the one place this must not fail is a machine where something is
-already broken. A frozen build carries the bundled packages' metadata
+already broken. It also carries the notices the GNU General Public License
+asks a program to show - whose it is, that there is no warranty, and where
+the licence can be read - since 2.11.2. A frozen build carries the bundled packages' metadata
 (cx_Freeze copies their dist-info into library.zip), so the package list
 works installed as well as from source.
 """
@@ -20,12 +22,12 @@ import platform
 import sys
 
 from PyQt5.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QFontDatabase
 from PyQt5.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
-                             QPushButton, QTreeWidget, QTreeWidgetItem,
-                             QVBoxLayout)
+                             QPlainTextEdit, QPushButton, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout)
 
-from .resources import icd_path, install_root
+from .resources import icd_path, install_root, license_path, notices_path
 from .settings_scope import settings
 from .version import APP_NAME, app_title, app_version
 
@@ -37,6 +39,18 @@ NOT_AVAILABLE = "not available"
 
 DESCRIPTION = ("A geospatial image labeling tool for creating ground truth "
                "datasets.")
+
+# The notices the GNU General Public License asks a program to show
+# (section 5 d, and "How to Apply These Terms"), since 2.11.2.
+LICENSE_ID = "GPL-3.0-or-later"
+SOURCE_URL = "https://github.com/rct-scientific-proc/GeoLabeller"
+COPYRIGHT = "Copyright (C) 2026 RCT Scientific Processing"
+LEGAL_NOTICE = (
+    "This program is free software: you can redistribute it and/or modify "
+    "it under the terms of the GNU General Public License as published by "
+    "the Free Software Foundation, either version 3 of the License, or (at "
+    "your option) any later version. It comes with ABSOLUTELY NO WARRANTY, "
+    "to the extent permitted by law. License... shows the license.")
 
 
 def _read(module_name: str, *attributes) -> str:
@@ -57,6 +71,7 @@ def is_frozen() -> bool:
 def app_rows() -> list:
     return [
         (APP_NAME, app_version() or NOT_AVAILABLE),
+        ("License", LICENSE_ID),
         ("Build", "installed build" if is_frozen() else "source checkout"),
         ("Python", platform.python_version()),
         ("Operating system", platform.platform()),
@@ -135,8 +150,43 @@ def report_text(sections=None) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def document_text(path) -> str:
+    """A text that ships with the application, or where it should be and
+    where else to read it - a damaged install must still say its licence."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return (f"{path} could not be read.\n\n"
+                f"{APP_NAME} is licensed under the GNU General Public "
+                "License, version 3 or (at your option) any later version:\n"
+                "https://www.gnu.org/licenses/gpl-3.0.html\n\n"
+                f"Its source code is at {SOURCE_URL}\n")
+
+
+class TextDialog(QDialog):
+    """A text to read: the licence, the notices."""
+
+    def __init__(self, title: str, text: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(720, 620)
+        self.text = QPlainTextEdit(text)
+        self.text.setReadOnly(True)
+        self.text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        close_button = QPushButton("Close")
+        close_button.setDefault(True)
+        close_button.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(close_button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.text, 1)
+        layout.addLayout(buttons)
+
+
 class AboutDialog(QDialog):
-    """The About window: the report as a tree, and a Copy button."""
+    """The About window: whose it is, the report as a tree, and a Copy
+    button."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -146,6 +196,12 @@ class AboutDialog(QDialog):
 
         heading = QLabel(f"<h2>{app_title()}</h2><p>{DESCRIPTION}</p>")
         heading.setTextFormat(Qt.RichText)
+        self.legal = QLabel(
+            f"<p>{COPYRIGHT}<br>{LEGAL_NOTICE}</p>"
+            f'<p>Source code: <a href="{SOURCE_URL}">{SOURCE_URL}</a></p>')
+        self.legal.setTextFormat(Qt.RichText)
+        self.legal.setWordWrap(True)
+        self.legal.setOpenExternalLinks(True)
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["", "Version"])
@@ -173,15 +229,35 @@ class AboutDialog(QDialog):
         close_button.setDefault(True)
         close_button.clicked.connect(self.accept)
 
+        self.license_button = QPushButton("&License...")
+        self.license_button.setToolTip(
+            "Read the GNU General Public License, version 3")
+        self.license_button.clicked.connect(self._show_license)
+        self.notices_button = QPushButton("&Third-Party Notices...")
+        self.notices_button.setToolTip(
+            "The software bundled with this, its licenses and its source")
+        self.notices_button.clicked.connect(self._show_notices)
+
         buttons = QHBoxLayout()
         buttons.addWidget(self.copy_button)
+        buttons.addWidget(self.license_button)
+        buttons.addWidget(self.notices_button)
         buttons.addWidget(self.copy_note, 1)
         buttons.addWidget(close_button)
 
         layout = QVBoxLayout(self)
         layout.addWidget(heading)
+        layout.addWidget(self.legal)
         layout.addWidget(self.tree, 1)
         layout.addLayout(buttons)
+
+    def _show_license(self):
+        TextDialog("GNU General Public License",
+                   document_text(license_path()), self).exec_()
+
+    def _show_notices(self):
+        TextDialog("Third-Party Notices",
+                   document_text(notices_path()), self).exec_()
 
     def _copy(self):
         QApplication.clipboard().setText(report_text(self._sections))

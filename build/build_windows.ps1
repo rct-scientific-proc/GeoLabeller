@@ -128,13 +128,30 @@ function Initialize-WixToolset {
 # Generated rather than kept as a second copy, so the licence someone agrees to
 # during setup cannot drift from the one in the repository. Without it WixUI
 # falls back to its own placeholder, which is Lorem ipsum.
+#
+# Paragraphs are run together for the page to wrap: LICENSE is wrapped for 80
+# columns, the page is narrower, and the GPL's 670 lines each broke into a long
+# one and a stub. Its centred headings are centred; no word is changed.
 function New-LicenseRtf([string]$SourcePath, [string]$OutPath) {
     if (-not (Test-Path $SourcePath)) {
         throw "No LICENSE at $SourcePath - the installer needs licence text."
     }
     $escaped = (Get-Content $SourcePath -Raw) `
         -replace '\\', '\\' -replace '\{', '\{' -replace '\}', '\}'
-    $body = ($escaped -split "`r?`n" | ForEach-Object { "$_\par" }) -join "`r`n"
+    $paragraphs = New-Object System.Collections.Generic.List[string]
+    $running = ""
+    foreach ($line in ($escaped -split "`r?`n")) {
+        $words = $line.Trim()
+        if ($words -and $line -notmatch '^ {10,}') {
+            $running = if ($running) { "$running $words" } else { $words }
+            continue
+        }
+        if ($running) { $paragraphs.Add("$running\par"); $running = "" }
+        if ($words) { $paragraphs.Add("\pard\qc $words\par\pard") }
+        else { $paragraphs.Add("\par") }
+    }
+    if ($running) { $paragraphs.Add("$running\par") }
+    $body = $paragraphs -join "`r`n"
     $rtf = "{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss\fcharset0 Tahoma;}}`r`n" +
            "\viewkind4\uc1\pard\f0\fs18 $body`r`n}"
     Set-Content -Path $OutPath -Value $rtf -Encoding ascii

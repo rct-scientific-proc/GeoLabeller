@@ -188,3 +188,25 @@ old project files always load unchanged.
 
 - Python 3.10+ (the pinned environment uses 3.14)
 - PyQt5, rasterio, numpy, pyproj, h5py, affine
+
+## License
+
+Copyright (C) 2026 RCT Scientific Processing
+
+GeoLabeller is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+GeoLabeller is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License for more details:
+[LICENSE](LICENSE), or <https://www.gnu.org/licenses/>.
+
+This is the license from version 2.11.2 on. Versions released before it under
+the MIT License remain available under that license.
+
+The installer also carries other people's software, PyQt5 (GPL-3.0) and Qt
+(LGPL-3.0) among it: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists it
+all, with its licenses and where its source is. The license does not apply to
+what you make with GeoLabeller - projects, labels and exports are yours.

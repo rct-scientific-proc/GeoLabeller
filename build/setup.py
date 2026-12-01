@@ -101,6 +101,16 @@ for _document in ("GeoLabeller-ICD.pdf", "GeoLabeller-HowTo.pdf",
     if _document_file.exists():
         include_files.append((str(_document_file), _document))
 
+# The licence (GPL-3.0-or-later since 2.11.2) travels with the program, as
+# it asks, with the notices of what is bundled and their licences' texts.
+# Not optional: without them the installer may not be given to anybody.
+include_files.append((str(_repo_root / "LICENSE"), "LICENSE.txt"))
+include_files.append((str(_repo_root / "THIRD-PARTY-NOTICES.md"),
+                      "THIRD-PARTY-NOTICES.md"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gather_licenses import gather as gather_licenses  # noqa: E402
+include_files += gather_licenses()
+
 # Dependencies to include
 build_exe_options = {
     # Optimization level: 0=none, 1=basic (-O), 2=full (-OO removes docstrings)
@@ -263,7 +273,7 @@ setup(
     version=VERSION,
     description="A geospatial image labeling tool for creating ground truth datasets",
     author=AUTHOR,
-    license="MIT",
+    license="GPL-3.0-or-later",
     options={
         "build_exe": build_exe_options,
         "bdist_msi": bdist_msi_options,
