@@ -7,8 +7,7 @@ to 5.2, top-level "model_review"), one record per verdict given in the
 Model Review window and imported, and a chip reviewed before - same
 image, centre within a few pixels - was kept off the grid by it. That
 list is still read, once, to move its notes into a file as it is
-opened, and the index below still serves a detector run's skip of what
-an earlier run's file holds.
+opened.
 
 A chip is named by its image's FILE NAME, not its path: that is how the
 team's file names it, and it is what survives a project whose imagery
@@ -249,30 +248,6 @@ class LedgerIndex:
                            and verdict.predicted != predicted, distance)
                     found.append((key, verdict))
         found.sort(key=lambda item: item[0])
-        return found
-
-
-    def within(self, image, pixel_x: float, pixel_y: float, radius: float,
-               group: "str | None" = None) -> list:
-        """Every entry within ``radius`` of this place on this image -
-        any radius, not only the tolerance - leaving out entries of
-        another group when ``group`` is given (a same-named image
-        elsewhere is not this one). For Find Candidates' skip (2.9.1)."""
-        name = image_key(image)
-        radius = max(0.0, float(radius))
-        column, row = int(pixel_x // self._cell), int(pixel_y // self._cell)
-        reach = int(radius // self._cell) + 1
-        found = []
-        for dx in range(-reach, reach + 1):
-            for dy in range(-reach, reach + 1):
-                for verdict in self._buckets.get(
-                        (name, column + dx, row + dy), ()):
-                    if group is not None and verdict.group \
-                            and verdict.group != group:
-                        continue
-                    if math.hypot(verdict.pixel_x - pixel_x,
-                                  verdict.pixel_y - pixel_y) <= radius:
-                        found.append(verdict)
         return found
 
 

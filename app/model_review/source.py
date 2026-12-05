@@ -54,9 +54,6 @@ _SCORE_KEYS = ("score", "confidence", "probability", "prob", "p")
 # not hide a later key (2.9.17); none with words means no description.
 _DESCRIPTION_KEYS = ("description", "note", "comment", "reason")
 _LIST_KEYS = ("chips", "items", "records", "mistakes", "predictions")
-# A chip no model called anything: a detector's (app/detect, 2.9.0).
-# Not a class of the project's, and the one such name a file may use.
-CANDIDATE = "candidate"
 
 
 @dataclass(frozen=True)
@@ -365,13 +362,12 @@ def _image_size(image, size_of) -> tuple | None:
 
 
 def match_candidates(candidates, project, malformed: int = 0,
-                     size_of=file_size, extra_classes=()) -> tuple:
+                     size_of=file_size) -> tuple:
     """(chips, report): every candidate the project can take, placed on
     its image at that image's resolution. ``size_of(path)`` reads a
-    raster's size when the project did not record it; ``extra_classes``
-    are taken besides the project's (CANDIDATE, for the window)."""
+    raster's size when the project did not record it."""
     report = MatchReport(total=len(candidates), malformed=malformed)
-    classes = set(project.classes) | set(extra_classes)
+    classes = set(project.classes)
     by_name: dict = {}
     for path, image in project.images.items():
         by_name.setdefault(image_key(image.path or path), []).append(
@@ -450,10 +446,7 @@ def match_candidates(candidates, project, malformed: int = 0,
 
 def called(chip) -> str:
     """What the file said of the chip, in a few words: "model: vessel
-    0.97", or for a detector's candidate "found: 0.33", its score
-    being how far it stood out, not a class's likelihood."""
-    if chip.predicted == CANDIDATE:
-        return f"found: {chip.score:.2f}"
+    0.97"."""
     return f"model: {chip.predicted} {chip.score:.2f}"
 
 

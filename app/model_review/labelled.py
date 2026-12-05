@@ -39,7 +39,7 @@ class Near:
 
 def default_distance() -> float:
     """The Import Options distance: one number means "the same object"
-    everywhere - duplicates on import, the detector's skip, and this."""
+    everywhere - duplicates on import, and this."""
     return duplicates.distance_px()
 
 

@@ -77,7 +77,6 @@ from .model_review.window import ModelReviewWindow
 from .model_review.learner import checked as learning_checked
 from .confidence_review.ratings import SUGGESTED_KEY
 from .confidence_review.window import SuggestWindow
-from .detect.dialog import EVERY, SELECTED, DetectDialog
 from .relocate import (RelocateImagesDialog, RemoveMissingImagesDialog,
                        missing_images, silently_resolve)
 from .snippet_editor import SnippetEditor
@@ -524,7 +523,6 @@ class MainWindow(QMainWindow):
         self._model_review = None
         # The suggested-ratings window (2.11.0), while it is open.
         self._confidence_suggest = None
-        self._detect_dialog = None      # Labels > Find Candidates...
         self._cleaner = None            # Labels > Clean Close Labels...
         # View > Hover Snippet (app/hover_snippet, 2.9.2): the window,
         # the loader that reads for it, and the label it is wanted for.
@@ -1067,15 +1065,6 @@ class MainWindow(QMainWindow):
             "a JSON file, imported as labels")
         review_action.triggered.connect(self._open_model_review)
         labels_menu.addAction(review_action)
-
-        # Find Candidates: a detector proposes places that stand out,
-        # Model Review checks them (app/detect, 2.9.0)
-        detect_action = QAction("&Find Candidates...", self)
-        detect_action.setStatusTip(
-            "A detector proposes places that stand out on the imagery, "
-            "to check and label in Model Review")
-        detect_action.triggered.connect(self._open_detector)
-        labels_menu.addAction(detect_action)
 
         # Two labels within a few pixels on one image, looked at side by
         # side and thinned (app/close_labels, 2.9.2)
@@ -5111,7 +5100,6 @@ class MainWindow(QMainWindow):
         # Clear project state
         self._close_display_dialog()
         self._close_model_review()
-        self._close_detector()
         self._close_cleaner()
         self._history.clear()
         self.project = LabelProject()
@@ -5247,7 +5235,6 @@ class MainWindow(QMainWindow):
 
             self._close_display_dialog()
             self._close_model_review()
-            self._close_detector()
             self._close_cleaner()
             self._history.clear()
             # Taken before the read: a save from elsewhere during it must
@@ -5527,7 +5514,6 @@ class MainWindow(QMainWindow):
         self.layer_panel.clear()
         self._close_display_dialog()
         self._close_model_review()
-        self._close_detector()
         self._close_cleaner()
         self._project_path = None
         self._restore_from_recovery(path)
@@ -6013,54 +5999,6 @@ class MainWindow(QMainWindow):
     def _class_colours(self) -> list:
         return [self._get_class_color(name) for name in self.project.classes]
 
-    # ------------------------------------------------------------------
-    # Find Candidates (app/detect): a detector proposes, Model Review
-    # checks (2.9.0)
-    # ------------------------------------------------------------------
-
-    def _open_detector(self):
-        """Labels > Find Candidates...: the detector's window."""
-        if self._detect_dialog is None:
-            dialog = self._detect_dialog = DetectDialog(
-                lambda: self.project, self._images_for_detector,
-                lambda: self._project_path, self)
-            dialog.finished_run.connect(self._on_candidates_found)
-        self._detect_dialog.show()
-        self._detect_dialog.raise_()
-        self._detect_dialog.activateWindow()
-
-    def _images_for_detector(self, choice: str) -> list:
-        """The project images a Find Candidates choice names: every
-        image, the selected group's, or those shown on the map."""
-        if choice == EVERY:
-            return list(self.project.images.values())
-        if choice == SELECTED:
-            layer_ids = self.layer_panel.get_all_layers_in_selected_group()
-        else:
-            layer_ids = [layer_id for layer_id, layer
-                         in self.canvas._layers.items() if layer.visible]
-        # Two layers of one file are one image: by identity, not by the
-        # dataclass equality a list membership test runs (5 s against 3 ms
-        # at 13,000 images).
-        images, seen = [], set()
-        for layer_id in layer_ids:
-            layer = self.canvas.get_layer(layer_id)
-            image = (self._project_image_for(layer.file_path)
-                     if layer is not None else None)
-            if image is not None and id(image) not in seen:
-                seen.add(id(image))
-                images.append(image)
-        return images
-
-    def _on_candidates_found(self, path: str, report):
-        """The detector's file is written: Model Review opens it."""
-        self.statusBar.showMessage("Find Candidates: " + report.summary(),
-                                   12000)
-        if not report.found:
-            return                      # nothing to review
-        self._open_model_review()
-        self._model_review.open_file(path)
-
     def _open_model_review(self):
         """Labels > Model Review...: a file of the model's mistakes, each
         chip to be given its real class or ignored, then imported."""
@@ -6077,15 +6015,6 @@ class MainWindow(QMainWindow):
         self._model_review.show()
         self._model_review.raise_()
         self._model_review.activateWindow()
-
-    def _close_detector(self):
-        """The project is being replaced, or the window closed: the
-        detector's window goes with it, its run stopped (a run left
-        running at exit aborted the process, 2.9.1)."""
-        dialog, self._detect_dialog = self._detect_dialog, None
-        if dialog is not None:
-            dialog.close()
-            dialog.deleteLater()
 
     # ------------------------------------------------------------------
     # Clean Close Labels (app/close_labels, 2.9.2)
@@ -8567,7 +8496,6 @@ class MainWindow(QMainWindow):
             editor.close()
         # So would the Model Review window, with verdicts nobody can import.
         self._close_model_review()
-        self._close_detector()
         self._close_cleaner()
         # The hover snippet is a window of its own too; and a read for
         # it still going has nobody to tell.

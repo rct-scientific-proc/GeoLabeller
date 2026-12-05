@@ -71,8 +71,7 @@ from dataclasses import replace
 
 from .ledger import DEFAULT_TOLERANCE_PX, IGNORE, LedgerIndex, Verdict
 from . import labelled, outcomes
-from .source import (CANDIDATE,
-                     by_class, called, match_candidates, read_candidates)
+from .source import by_class, called, match_candidates, read_candidates
 
 CAPTION_PX = 20                 # the strip under each chip's picture
 GRID_SPACING = 8
@@ -793,9 +792,8 @@ class ModelReviewWindow(QWidget):
         self.tolerance_spin.setValue(int(DEFAULT_TOLERANCE_PX))
         self.tolerance_spin.setSuffix(" px")
         self.tolerance_spin.setToolTip(
-            "How close a candidate of a new detector run must lie to one\n"
-            "of the last run's to be it again, and how close a chip to an\n"
-            "entry of a project's old memory (before 2.9.4) to take it.")
+            "How close a chip must lie to an entry of a project's old\n"
+            "memory (before 2.9.4) to take it.")
         self.tolerance_spin.setKeyboardTracking(False)
         self.tolerance_spin.editingFinished.connect(self.setFocus)
         more.addWidget(self.tolerance_spin)
@@ -1153,8 +1151,7 @@ class ModelReviewWindow(QWidget):
                       f"{type(exc).__name__}: {exc}")
             return False
         chips, report = match_candidates(candidates, self._project(),
-                                         malformed,
-                                         extra_classes=(CANDIDATE,))
+                                         malformed)
         if not chips:
             self._say(f"Nothing in {name} could be matched to this "
                       f"project.\n\n{report.summary()}.")

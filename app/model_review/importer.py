@@ -84,8 +84,7 @@ class ImportResult:
 
 
 def description_for(chip, source: str) -> str:
-    """What the model said, as the label's description - or, for a
-    detector's candidate, that it was found and how strongly - and the
+    """What the model said, as the label's description, and the
     file's own words on the chip after " - ", when it has any."""
     text = called(chip)
     if source:

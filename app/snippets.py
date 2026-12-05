@@ -194,8 +194,8 @@ def nodata_mask(data, nodata):
 #     +inf or -inf.
 #
 # no_data() is that definition, and nothing else decides it: the canvas
-# loaders, the detail tiles, the snippets, both HDF5 pixel formats, the
-# detectors and the sampled statistics all ask it.
+# loaders, the detail tiles, the snippets, both HDF5 pixel formats and
+# the sampled statistics all ask it.
 #
 # It is rasterio's dataset_mask() but for two things: that call answers
 # a four-band file with a nodata value by its fourth band's mask alone -
