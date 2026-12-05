@@ -2,6 +2,25 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.3 (2026-12-05)
+
+Find Candidates has been removed: Labels > Find Candidates... and its
+detectors were outside what GeoLabeller is for. A candidates file
+written by an earlier version no longer opens in Model Review - its
+"candidate" chips are not a class of the project's. Version 2.11.2 is
+the last with it.
+
+With View > Cycling > Stop at Objects Labelled on Other Images on,
+one more Space after an image's last object now shows the whole image,
+framed as if it had no objects, to look for anything the close-up stops
+missed; the next Space goes on to the next image. Ctrl+Space goes back
+the same way. Object Cycle is unchanged.
+
+At each stop the Class box now switches to the object's class, so a
+label placed there is of that object and links to it. Away from a stop
+(the whole-image view, an image without stops, or once the cycle is
+left) the box goes back to the class you last chose yourself.
+
 ## 2.11.2 (2026-12-01)
 
 GeoLabeller is now licensed under the GNU General Public License,
