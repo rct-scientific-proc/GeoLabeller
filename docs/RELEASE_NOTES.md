@@ -2,6 +2,54 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.5 (2026-12-05) - Fixes to the cycle stops and Waterfall
+
+Fixes found by a review of the stops at objects labelled on other
+images (2.11.3) and the new Waterfall (2.11.4).
+
+The Class box at a stop:
+
+- Renaming your own class (Labels > Rename Class...) part-way through a
+  cycle lost it: at the next stop of that class the box kept the
+  previous object's class, and a label placed there was saved with the
+  wrong class and not linked. The box now follows the rename, and each
+  stop takes its object's class as it is now.
+- Renaming the class of the object a stop shows made it your own class,
+  so the whole-image look showed it instead of yours. It no longer does.
+- If your own class goes during a cycle (its addition undone), the box
+  goes to the first class rather than staying on the last object's.
+- Opening a project, or starting a new one, at a stop left the box on
+  the object's class. It goes back to yours.
+- Choosing the class a stop already shows, by its number key or from
+  the list, now makes it your own, as choosing any other class does.
+
+Where a cycle opens:
+
+- A cycle started afresh on the image an earlier run was left on
+  opened at that run's stop or whole-image look - after selecting
+  another group, or pressing C at the end of a group of one image,
+  whose stops could then never be seen again. A fresh run starts at its
+  first stop.
+- Switching View > Cycling > Stop at Objects Labelled on Other Images
+  on after Ctrl+Space, or removing the image shown after one, opened the
+  image at its whole-image look, and Space went past all of its stops.
+  It opens at the first stop. Switched on at the end of a run, the run
+  no longer says it is over.
+
+Waterfall:
+
+- Undo or redo of an edit on another image of the group, Show on Map
+  (J in the Snippet Editor, or a label picked in the Labeled Images
+  panel) and Zoom to Layer showed an empty view, or switched a second
+  image on out of sight. They now go to that image, as Space would, and
+  Show on Map zooms in on the label as it does on the map.
+- Removing the group being stepped through leaves Waterfall, rather
+  than staying in it with nothing to show.
+- The Ctrl hover snippet is shown the way Waterfall shows the image, as
+  stored in the file, rather than turned north-up.
+- Measuring with Shift+drag gives ground metres on a georeferenced
+  image, as the scale bar does, rather than pixels.
+
 ## 2.11.4 (2026-12-05) - Waterfall, one image at a time
 
 Waterfall (W) has been rebuilt. Instead of stacking the group's images
