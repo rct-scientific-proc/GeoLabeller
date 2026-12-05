@@ -75,13 +75,32 @@ def set_north_up(on: bool):
     app_settings().setValue(NORTH_UP_KEY, bool(on))
 
 
+# Waterfall shows its images as stored in the file, not north-up: the
+# snippet follows the canvas there whatever the switch says (bug hunt
+# 2026-12-05). Set by the main window on the UI thread; a read on a worker
+# reads it once.
+_raw_display = False
+
+
+def set_raw_display(on: bool):
+    global _raw_display
+    _raw_display = bool(on)
+
+
+def oriented() -> bool:
+    """Is the hover snippet turned north-up just now: the switch on, and
+    the canvas showing the map rather than images as stored."""
+    return north_up() and not _raw_display
+
+
 def read_hover_snippet(image_path: str, pixel_x: float, pixel_y: float,
                        size_px: int, display=None) -> "np.ndarray | None":
     """What the hover's loader reads with: the map-oriented snippet, or
     the file's framing while View > Hover Snippet > Oriented as on the
-    map is unticked - decided at each read, so one loader serves both
-    looks (the main window keys its cache by the look, 2.9.17)."""
-    reader = read_map_oriented_snippet if north_up() else read_label_snippet
+    map is unticked (or Waterfall shows images as stored) - decided at
+    each read, so one loader serves both looks (the main window keys its
+    cache by the look, 2.9.17)."""
+    reader = read_map_oriented_snippet if oriented() else read_label_snippet
     return reader(image_path, pixel_x, pixel_y, size_px, display=display)
 
 

@@ -7380,12 +7380,26 @@ class MapCanvas(QGraphicsView):
         """Return (distance, unit) for a ruler line.
 
         Geo layers give geodesic metres (scene coords are Web Mercator, so both
-        endpoints are converted to WGS84 and measured with Haversine). The
-        non-georeferenced pixel zone has no real-world scale, so distance is
-        reported in source pixels instead.
+        endpoints are converted to WGS84 and measured with Haversine). In the
+        pixel zone an image with georeferencing (shown as stored, Waterfall)
+        is measured on the ground by it; one without has no real-world
+        scale, so distance is reported in source pixels instead.
         """
-        start_easting = self._scene_to_web(start)[0]
+        start_easting, start_northing = self._scene_to_web(start)
         if self.is_in_pixel_zone(start_easting):
+            layer_id = self._layer_id_at(start_easting, start_northing)
+            layer = self._layers.get(layer_id) if layer_id else None
+            if layer is not None:
+                # A georeferenced image shown as stored (Waterfall): the
+                # ground length by its own georeferencing, metres as the
+                # scale bar reads there - not its pixels (bug hunt
+                # 2026-12-05).
+                ends = [layer.pixel_to_latlon(*layer.scene_to_pixel(
+                            *self._scene_to_web(point)))
+                        for point in (start, end)]
+                if None not in ends:
+                    (lon1, lat1), (lon2, lat2) = ends
+                    return geodesic_distance(lat1, lon1, lat2, lon2), "m"
             # Coordinate differences are origin-invariant, so raw scene deltas
             # give the correct pixel distance.
             d_scene = math.hypot(end.x() - start.x(), end.y() - start.y())

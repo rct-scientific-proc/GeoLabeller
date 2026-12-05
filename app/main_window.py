@@ -6,6 +6,7 @@ import json
 import math
 import os
 from contextlib import contextmanager
+import dataclasses
 import platform
 import tempfile
 import threading
@@ -41,7 +42,7 @@ from .axis_ruler import MapCanvasWithAxes
 from .canvas import (MapCanvas, CanvasMode, CYCLE_MODES, STEP_CYCLE_MODES,
                      AsyncFileLoaderThread, LoadCancelled, TiledLayer,
                      MARKERS_DOTS, MARKERS_EVERY, MARKERS_ONE, MARKER_MODES,
-                     _emit_safely, crs_placeable)
+                     PIXEL_ZONE_SCALE, _emit_safely, crs_placeable)
 from .class_editor import (ClassEditorDialog, DescriptionEditorDialog,
                            MaskNameEditorDialog, RenameClassDialog)
 from .close_labels import CloseLabelsWindow
@@ -768,7 +769,7 @@ class MainWindow(QMainWindow):
         self.layer_panel.hard_negative_unflag_requested.connect(
             self._on_hard_negative_toggled)
         self.layer_panel.zoom_to_layer_requested.connect(
-            self.canvas.zoom_to_layer)
+            self._zoom_to_layer_requested)
         self.layer_panel.reveal_label_requested.connect(self._reveal_label)
         self.snippet_panel.reveal_requested.connect(self._reveal_label)
         self.layer_panel.layer_removed.connect(self.canvas.remove_layer)
@@ -1477,6 +1478,10 @@ class MainWindow(QMainWindow):
         self.class_combo = QComboBox()
         self.class_combo.setMinimumWidth(150)
         self.class_combo.currentTextChanged.connect(self._on_class_changed)
+        # Picked from the list even when it is the class shown already (a
+        # cycle's stop chose it): the user's from then on.
+        self.class_combo.activated.connect(
+            lambda index: self._class_chosen(self.class_combo.itemText(index)))
         row.addWidget(self.class_combo)
         row.addSpacing(6)
 
@@ -1533,6 +1538,9 @@ class MainWindow(QMainWindow):
             class_index = event.key() - Qt.Key_1  # 0-8
             if class_index < len(self.project.classes):
                 self.class_combo.setCurrentIndex(class_index)
+                # The class a cycle's stop shows already changes nothing in
+                # the box, so no signal says the user chose it: say so here.
+                self._class_chosen(self.class_combo.currentText())
                 event.accept()
                 return
 
@@ -1705,15 +1713,52 @@ class MainWindow(QMainWindow):
         self.layer_panel.uncheck_layers(shown)
         self._waterfall_group = list(layer_ids)
         self.canvas.layout_waterfall(layer_ids)
+        self._hover_look_changed()
         # Every label onto its (now raw) image, then the georeferenced
         # ones onto the other images that also contain them.
         self._refresh_label_markers()
         self._update_waterfall_projections()
 
+    def _waterfall_go_to(self, layer_id: str) -> bool:
+        """Waterfall shows one image of its run at a time, each in a place
+        of its own: to show something on another image of the run, the run
+        goes to that image, as Space would. Centring on it where it lies
+        switched off showed an empty rectangle, and switching it on put a
+        second image out of sight (bug hunt 2026-12-05). True when the
+        image is one of the run's."""
+        if (self.canvas._mode != CanvasMode.WATERFALL
+                or layer_id not in self._cycle_layers):
+            return False
+        if layer_id != self._cycle_shown:
+            self._cycle_at_end = False
+            self._cycle_index = self._cycle_layers.index(layer_id)
+            self._cycle_show(layer_id)
+            self._show_cycle_status()
+        return True
+
+    def _layer_of_label(self, label_id: int) -> "str | None":
+        image, _label = self.project.get_label_by_id(label_id)
+        if image is None:
+            return None
+        return self.canvas._path_to_layer.get(image.path)
+
+    def _hover_look_changed(self):
+        """The hover snippet (Ctrl held) is turned as the canvas shows the
+        image: in Waterfall that is as stored, not north-up as the map
+        (bug hunt 2026-12-05). The reads in flight and the cache are of
+        the other look - dropped and keyed apart, as for the View menu's
+        switch."""
+        hover_snippet.set_raw_display(self.canvas._waterfall_active)
+        self.canvas.end_hover()
+        if self._hover_loader is not None:
+            self._hover_loader.cancel_all()
+            self._hover_loader.set_cache_salt(hover_snippet.oriented())
+
     def _unstack_waterfall(self):
         """Put the group back as Waterfall found it: on the map again, and
         the images of it the user had switched on, on."""
         self.canvas.clear_waterfall()
+        self._hover_look_changed()
         back, self._waterfall_hid = self._waterfall_hid, []
         self._waterfall_group = []
         back = [layer_id for layer_id in back
@@ -1731,6 +1776,7 @@ class MainWindow(QMainWindow):
         self._waterfall_group = []
         if self.canvas._mode == CanvasMode.WATERFALL:
             self._set_mode(CanvasMode.PAN)
+        self._hover_look_changed()
 
     def _repeat_starts_a_new_cycle(self, mode: CanvasMode) -> bool:
         """Whether pressing a cycle mode's key while in it means "go".
@@ -1795,6 +1841,14 @@ class MainWindow(QMainWindow):
         self._cycle_at_end = False
         self._cycle_end_view = None
         self.group_label.setText("")
+
+    def _start_afresh(self):
+        """A run that starts over rather than resuming a detour's takes up
+        no stop a run before it was left at. It did, when its first image
+        was the one left: a one-image group pressed C at its end opened on
+        the whole look and ended at once, its stops never seen again (bug
+        hunt 2026-12-05)."""
+        self._stop_resume = None
 
     def _parked_cycle_index(self, layers: list[str],
                             mode: CanvasMode = CanvasMode.CYCLE
@@ -1966,7 +2020,14 @@ class MainWindow(QMainWindow):
                     return
                 self._cycle_show(self._cycle_layers[self._cycle_index])
             else:
+                # At its first stop, whichever way the run last moved: after
+                # Ctrl+Space it opened on the whole look, and Space went on
+                # past every stop (bug hunt 2026-12-05).
+                self._cycle_direction = -1
                 self._cycle_zoom_to(self._cycle_shown)
+                if self._stop_index >= 0:
+                    # Stops to see on the final image: not the end yet.
+                    self._cycle_at_end = False
             self._show_cycle_status()
 
     def _known_objects(self) -> known_objects.ObjectIndex:
@@ -2057,9 +2118,9 @@ class MainWindow(QMainWindow):
             self._restore_own_class()
             self.canvas.zoom_to_layer(layer_id, immediate=True)
             return
-        if not 0 <= self._stop_index < len(self._stops):
+        stop = self._current_stop()
+        if stop is None:
             return
-        stop = self._stops[self._stop_index]
         viewport = self.canvas.viewport()
         self.canvas.zoom_to_world(
             known_objects.window(stop, self._stop_floor(layer),
@@ -2067,6 +2128,37 @@ class MainWindow(QMainWindow):
             immediate=True)
         self._stop_scale_set = self.canvas._scene_units_per_pixel()
         self._follow_object_class(stop.obj)
+
+    def _current_stop(self):
+        """The stop the run is at, or None - its object as the project has
+        it now. An image's stops are found once, when it is shown; a class
+        renamed or a label re-classed since would otherwise leave the stop
+        on the old class: the Class box kept the last object's class, and a
+        label placed there was of it and linked to nothing (bug hunt
+        2026-12-05). Where the stop is stays as it was found."""
+        if not 0 <= self._stop_index < len(self._stops):
+            return None
+        stop = self._stops[self._stop_index]
+        if not self._classes_as_found(stop.obj):
+            fresh = self._known_objects().by_id.get(stop.obj.object_id)
+            if fresh is not None:
+                stop = dataclasses.replace(stop, obj=fresh)
+                self._stops[self._stop_index] = stop
+        return stop
+
+    def _classes_as_found(self, obj) -> bool:
+        """Whether the object's labels still have the classes it was found
+        with, the most common the same. Its own labels only: reading every
+        object again takes 130-190 ms at 20,000 labels - not a cost for
+        each Space after an edit."""
+        counts: dict = {}
+        for member in self.project._object_id_index.get(obj.object_id, ()):
+            _image, label = self.project.get_label_by_id(member)
+            if label is not None:
+                counts[label.class_name] = counts.get(label.class_name, 0) + 1
+        return (set(counts) == obj.classes
+                and counts.get(obj.class_name, 0) == max(counts.values(),
+                                                         default=0))
 
     def _whole_view_index(self) -> "int | None":
         """The stop index of the whole-image look that follows an image's
@@ -2097,9 +2189,11 @@ class MainWindow(QMainWindow):
     def _follow_object_class(self, obj):
         """At a stop the Class box takes the object's class (2026-12-05):
         a label placed there is of the object - and, of its class, links
-        to it. A class the project no longer has is left alone."""
+        to it. For a class the project no longer has, the box is the
+        user's own - not the class the stop before left in it."""
         name = obj.class_name
         if not name or name not in self.project.classes:
+            self._restore_own_class()
             return
         if self.class_combo.currentText() != name:
             self._set_class_by_cycle(name)
@@ -2113,8 +2207,13 @@ class MainWindow(QMainWindow):
             return
         self._class_switched = False
         own = self._own_class
-        if (own and own in self.project.classes
-                and self.class_combo.currentText() != own):
+        if own not in self.project.classes:
+            # The user's class went meanwhile (its add undone, merged away):
+            # the box falls back as a refill does when the class it shows
+            # goes - to the first - not left on the last object's class.
+            own = self.project.classes[0] if self.project.classes else None
+            self._own_class = own
+        if own and self.class_combo.currentText() != own:
             self._set_class_by_cycle(own)
 
     def _learn_stop_zoom(self):
@@ -2171,7 +2270,7 @@ class MainWindow(QMainWindow):
             return
         if self.canvas._path_to_layer.get(image_path) != self._cycle_shown:
             return
-        stop = self._stops[self._stop_index]
+        stop = self._current_stop()
         _image, label = self.project.get_label_by_id(label_id)
         if label is None:
             return
@@ -2276,6 +2375,8 @@ class MainWindow(QMainWindow):
 
         # Pick up where a detour left off, else start at the last layer.
         resumed = self._parked_cycle_index(self._cycle_layers)
+        if resumed is None:
+            self._start_afresh()
         self._cycle_at_end = False
         self._cycle_index = (resumed if resumed is not None
                              else len(self._cycle_layers) - 1)
@@ -2337,6 +2438,8 @@ class MainWindow(QMainWindow):
             was_on = parked[0][parked[1]]
             if was_on in queue and set(parked[0]) <= set(group):
                 resumed = queue.index(was_on)
+        if resumed is None:
+            self._start_afresh()
         self._cycle_layers = queue
         self._cycle_group = list(group)
         self._cycle_mode = CanvasMode.LABELED_CYCLE
@@ -2540,6 +2643,8 @@ class MainWindow(QMainWindow):
             if was_on in queue:
                 index = queue.index(was_on)
         resumed = start is None and index is not None
+        if not resumed:
+            self._start_afresh()
         if index is None:
             index = len(queue) - 1
         self._object_cycle_views = views
@@ -2620,6 +2725,7 @@ class MainWindow(QMainWindow):
         if resumed is not None:
             self._cycle_layers, self._cycle_index = resumed
         else:
+            self._start_afresh()
             self._cycle_layers = [lid for lid in group if lid in on_screen]
             self._cycle_index = len(self._cycle_layers) - 1
         if not self._cycle_layers:
@@ -2760,9 +2866,17 @@ class MainWindow(QMainWindow):
         if not self._cycle_layers:
             self._cycle_index = -1
             self._cycle_at_end = False
+            if self.canvas._mode == CanvasMode.WATERFALL:
+                # Not left in a Waterfall of nothing: the waypoints hidden
+                # and the map's detail held back until another mode key
+                # (bug hunt 2026-12-05).
+                self._set_mode(CanvasMode.PAN)
             self.statusBar.showMessage(
                 "Cycle ended: its images were removed", 5000)
             return
+        # Opened at its first stop, as a step on shows an image - not at its
+        # whole look because the step before was a step back.
+        self._cycle_direction = -1
         self._cycle_show(self._cycle_layers[self._cycle_index])
         self._show_cycle_status()
 
@@ -2927,10 +3041,14 @@ class MainWindow(QMainWindow):
         """Handle class selection change."""
         self.canvas.set_current_class(class_name)
         if not self._class_by_cycle:
-            # The user's choice: what the box comes back to away from a
-            # cycle's stop (2026-12-05).
-            self._own_class = class_name
-            self._class_switched = False
+            self._class_chosen(class_name)
+
+    def _class_chosen(self, class_name: str):
+        """The user's choice: what the box comes back to away from a
+        cycle's stop (2026-12-05) - also when it is the class a stop shows
+        already, picked from the list or by its key."""
+        self._own_class = class_name
+        self._class_switched = False
 
     def _update_class_combo(self):
         """Update the class combo box with current classes."""
@@ -3634,6 +3752,13 @@ class MainWindow(QMainWindow):
             layer_id = self._add_layer_for_reveal(image)
             if layer_id is None:
                 return
+        if self._waterfall_go_to(layer_id):
+            # Its image is one of the run's: shown as stored, the label in
+            # it as close as on the map - not the whole image framed, nor
+            # a second image switched on out of sight.
+            self.canvas.prefer_label(label_id)
+            self._zoom_to_raw_label(layer_id, label_id)
+            return
         self.layer_panel.check_layers([layer_id])
         # With one marker per object, this is the one of its object to
         # draw (2.9.2).
@@ -3650,6 +3775,28 @@ class MainWindow(QMainWindow):
             # Pixel-zone images have no meaningful lon/lat (nor has a
             # label nobody gave one, hunt M9); frame the layer.
             self.canvas.zoom_to_layer(layer_id)
+
+    def _zoom_to_raw_label(self, layer_id: str, label_id: int):
+        """Centre a label on an image shown as stored (Waterfall) with the
+        ground across the view a reveal gives on the map, 10 m - by the
+        image's own pixel size; an image without one is framed whole."""
+        layer = self.canvas.get_layer(layer_id)
+        item = self.canvas._label_items.get(label_id)
+        metres = layer.source_metres_per_pixel() if layer is not None else None
+        if item is None or not metres:
+            self.canvas.zoom_to_layer(layer_id, immediate=True)
+            return
+        x, y = self.canvas._scene_to_web(item[0].sceneBoundingRect().center())
+        half = 5.0 / metres * PIXEL_ZONE_SCALE
+        self.canvas.zoom_to_world((x - half, y - half, x + half, y + half),
+                                  immediate=True)
+
+    def _zoom_to_layer_requested(self, layer_id: str):
+        """Layer panel > Zoom to Layer. In Waterfall an image of the run is
+        gone to, as Space would; framed where it lies switched off, the
+        view showed an empty rectangle (bug hunt 2026-12-05)."""
+        self._waterfall_go_to(layer_id)
+        self.canvas.zoom_to_layer(layer_id)
 
     def _show_label_on_map(self, label_id: int):
         """The Snippet Editor's Show on Map (J; 2026-11-19): Zoom to Label,
@@ -4877,6 +5024,14 @@ class MainWindow(QMainWindow):
         item = self.canvas._label_items.get(label_id)
         if item is None:
             return
+        if self.canvas._mode == CanvasMode.WATERFALL:
+            # One image of the run at a time, each in a place of its own:
+            # centred on a label of another, the view showed an empty
+            # rectangle (bug hunt 2026-12-05). The run goes to its image;
+            # a label off the run is left where it is.
+            layer_id = self._layer_of_label(label_id)
+            if layer_id is None or not self._waterfall_go_to(layer_id):
+                return
         ellipse = item[0]
         point = self.canvas.mapFromScene(ellipse.sceneBoundingRect().center())
         if not self.canvas.viewport().rect().contains(point):
@@ -4967,9 +5122,18 @@ class MainWindow(QMainWindow):
                             lists=("classes", "model_review")):
             self._mark_unsaved()
             count = self.project.rename_class(old, new)
+        if self._own_class == old:
+            # The user's class, whatever a cycle's stop shows meanwhile -
+            # left under its old name, the box had nothing to come back to.
+            self._own_class = new
         self._update_class_combo()
         if was_current:
-            self.class_combo.setCurrentText(new)
+            if self._class_switched:
+                # A stop's class, renamed: still the stop's, no choice of
+                # the user's (it became their own class).
+                self._set_class_by_cycle(new)
+            else:
+                self.class_combo.setCurrentText(new)
         self._refresh_label_markers()
         self._reseat_open_editors()
         if self._model_review is not None:
@@ -5295,6 +5459,19 @@ class MainWindow(QMainWindow):
         self._object_cycle_object = None
         self._object_cycle_start = None
         self._object_cycle_views = {}
+        # The stops too, and the Class box a stop chose: opened at one, the
+        # box kept the object's class and the next click labelled with it
+        # (bug hunt 2026-12-05). The box still holds the old project's
+        # classes here; its refill after keeps the user's when the new
+        # project has it, as for any open.
+        self._stops, self._stop_index = [], -1
+        self._stop_resume = None
+        self._stop_scale_set = None
+        if self._class_switched:
+            self._class_switched = False
+            own = self._own_class
+            if own and self.class_combo.findText(own) >= 0:
+                self._set_class_by_cycle(own)
 
     def _seat_project_controls(self, title: str):
         """Every control that reads the project, onto the project just
@@ -8309,7 +8486,7 @@ class MainWindow(QMainWindow):
             # loader stays: shutting it waited out a read in flight on
             # the UI thread, up to 5 s on a slow share (2.9.17).
             self._hover_loader.cancel_all()
-            self._hover_loader.set_cache_salt(hover_snippet.north_up())
+            self._hover_loader.set_cache_salt(hover_snippet.oriented())
 
     def _on_label_hover(self, label_id: int, _image_path: str):
         """The canvas: Ctrl held, the mouse at rest on this label."""
@@ -8323,7 +8500,7 @@ class MainWindow(QMainWindow):
             # at each read, the cache is keyed by the look.
             self._hover_loader = SnippetLoader(
                 self, reader=hover_snippet.read_hover_snippet)
-            self._hover_loader.set_cache_salt(hover_snippet.north_up())
+            self._hover_loader.set_cache_salt(hover_snippet.oriented())
             self._hover_loader.ready.connect(self._on_hover_snippet)
         if self._hover_popup is None:
             self._hover_popup = hover_snippet.HoverSnippet(self)
@@ -8341,7 +8518,7 @@ class MainWindow(QMainWindow):
         affine = image.get_affine()
         # ...when there is a map to turn to: a file with a CRS but no
         # transform is read as it lies (2.9.17).
-        if (hover_snippet.north_up() and affine is not None
+        if (hover_snippet.oriented() and affine is not None
                 and not affine.is_identity
                 and (image.crs_epsg is not None or bool(image.crs_wkt))):
             caption += "  \N{MIDDLE DOT}  as on the map"
