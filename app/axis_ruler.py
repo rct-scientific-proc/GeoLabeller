@@ -138,6 +138,12 @@ class AxisRuler(QWidget):
 
         view_bounds = self.canvas._get_view_bounds()
         west, south, east, north = view_bounds
+        if self.canvas.is_in_pixel_zone((west + east) / 2):
+            # Looking at the raw pictures (Waterfall, files with no
+            # georeferencing): heights there are rows, not latitudes. The
+            # longitude ruler leaves the zone blank the same way. By the
+            # centre: a framed image has a margin reaching out of the zone.
+            return
 
         # Convert to lat/lon
         _, lat_south = self.canvas._web_mercator_to_wgs84(0, south)

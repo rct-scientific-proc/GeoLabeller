@@ -452,10 +452,11 @@ class MainWindow(QMainWindow):
         self._object_cycle_object: str | None = None
         self._object_cycle_start: int | None = None
         self._object_cycle_views: dict[str, int] = {}
-        # Waterfall mode: the group stacked, and the images it switched on
-        # to show the whole stack - switched off again on the way out.
+        # Waterfall mode: the group laid out raw, and the images of it the
+        # user had switched on - off while it shows one at a time, back on
+        # on the way out.
         self._waterfall_group: list[str] = []
-        self._waterfall_turned_on: list[str] = []
+        self._waterfall_hid: list[str] = []
 
         # Last "Go to Coordinates" entry, re-filled next time it opens.
         self._goto_defaults: dict = {}
@@ -847,8 +848,6 @@ class MainWindow(QMainWindow):
         self.canvas.waypoint_add_requested.connect(self._add_waypoint_at)
         self.canvas.hard_negative_toggle_requested.connect(
             self._on_hard_negative_toggled)
-        self.canvas.waterfall_speed_changed.connect(
-            lambda msg: self.statusBar.showMessage(msg, 4000))
         self.canvas.waypoint_goto_requested.connect(self._goto_waypoint)
         self.canvas.waypoint_rename_requested.connect(self._rename_waypoint)
         self.canvas.waypoint_remove_requested.connect(self._remove_waypoint)
@@ -1426,10 +1425,10 @@ class MainWindow(QMainWindow):
         self.waterfall_action.setCheckable(True)
         self.waterfall_action.setShortcut("W")
         self.waterfall_action.setToolTip(
-            "Waterfall mode: stack a bottom-level group's images vertically.\n"
-            "Hold Space to glide up, Ctrl+Space to glide down; +/- changes\n"
-            "the glide speed. Starts at the bottom of the stack; all labels\n"
-            "stay visible.")
+            "Waterfall (W): step through a bottom-level group's images one "
+            "at a time, each as its pixels are stored on disk (not turned "
+            "to north-up), the whole image framed.\n"
+            "Space = next, Ctrl+Space = previous.")
         self.waterfall_action.triggered.connect(
             lambda: self._set_mode(CanvasMode.WATERFALL))
         menu.addAction(self.waterfall_action)
@@ -1512,7 +1511,7 @@ class MainWindow(QMainWindow):
         if event.key() == Qt.Key_Space and self.canvas._mode in STEP_CYCLE_MODES:
             # Handle space in stepping cycle modes globally. Ctrl+Space steps
             # backwards, matching the canvas handler and the documented
-            # shortcut. (Waterfall handles Space itself via hold-to-glide.)
+            # shortcut.
             if event.modifiers() & Qt.ControlModifier:
                 self._cycle_to_prev_layer()
             else:
@@ -1542,23 +1541,14 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event: QEvent) -> bool:
         """Filter events from child widgets.
 
-        Intercepts the Space key on the layer tree when in a cycle/waterfall
-        mode so the tree never toggles checkboxes: in stepping cycle modes it
-        advances the cycle; in waterfall mode it drives the hold-to-glide
-        (press starts, release stops), matching the canvas handler.
+        Intercepts the Space key on the layer tree when in a cycle mode
+        (Waterfall included) so the tree never toggles checkboxes: it steps
+        the cycle instead, matching the canvas handler.
         """
         etype = event.type()
         if (etype in (QEvent.KeyPress, QEvent.KeyRelease)
                 and event.key() == Qt.Key_Space):
             mode = self.canvas._mode
-            if mode == CanvasMode.WATERFALL:
-                if etype == QEvent.KeyPress and not event.isAutoRepeat():
-                    direction = (1 if event.modifiers() & Qt.ControlModifier
-                                 else -1)
-                    self.canvas.start_waterfall_glide(direction)
-                elif etype == QEvent.KeyRelease and not event.isAutoRepeat():
-                    self.canvas.stop_waterfall_glide()
-                return True  # Event consumed either way
             if etype == QEvent.KeyPress and mode in STEP_CYCLE_MODES:
                 # Ctrl+Space steps backwards, consistent with the canvas
                 # handler. (This block sat unreachable below the glide-speed
@@ -1569,14 +1559,6 @@ class MainWindow(QMainWindow):
                 else:
                     self._cycle_to_next_layer()
                 return True  # Event consumed
-        # Glide speed works from the tree too, matching the canvas handler.
-        if (etype == QEvent.KeyPress
-                and self.canvas._mode == CanvasMode.WATERFALL
-                and event.key() in (Qt.Key_Plus, Qt.Key_Equal,
-                                    Qt.Key_Minus, Qt.Key_Underscore)):
-            faster = event.key() in (Qt.Key_Plus, Qt.Key_Equal)
-            self.canvas.adjust_waterfall_speed(2.0 if faster else 0.5)
-            return True
         return super().eventFilter(obj, event)
 
     def _sync_mode_actions(self, mode: CanvasMode):
@@ -1603,8 +1585,14 @@ class MainWindow(QMainWindow):
             # at image 150 of 300 jumped to 300 and lost the position the
             # park/resume machinery exists to protect.
             self._sync_mode_actions(mode)
-            if mode == CanvasMode.WATERFALL:
-                self._repeat_waterfall()
+            if (mode == CanvasMode.WATERFALL and self.canvas._waterfall_active
+                    and self.layer_panel.selected_group_is_bottom_level()
+                    is False):
+                # A group of groups selected has no one run of images to
+                # step through: the one being stepped through stays.
+                self.statusBar.showMessage(
+                    "Waterfall needs a bottom-level group (no sub-groups) "
+                    "- the current one is kept", 5000)
                 return
             # ...but ignoring EVERY repeat was too much: finish a group,
             # select the next, press C, and nothing happened - the canvas
@@ -1639,22 +1627,24 @@ class MainWindow(QMainWindow):
             self.statusBar.clearMessage()
 
         if was_waterfall and mode != CanvasMode.WATERFALL:
-            self._leave_waterfall(mode)
+            self._leave_waterfall(mode, cycle_image)
 
         # Handle mode entry
         if mode in STEP_CYCLE_MODES:
-            self._start_step_cycle(mode)
-        elif mode == CanvasMode.WATERFALL:
-            self._start_waterfall_mode(start_at=cycle_image)
+            self._start_step_cycle(mode, start_at=cycle_image)
 
-    def _start_step_cycle(self, mode: CanvasMode):
-        """Start (or resume) the stepping cycle ``mode`` names."""
+    def _start_step_cycle(self, mode: CanvasMode,
+                          start_at: "str | None" = None):
+        """Start (or resume) the stepping cycle ``mode`` names. Waterfall
+        opens on ``start_at``, the image a cycle was on, when it can."""
         if mode == CanvasMode.CYCLE:
             self._start_cycle_mode()
         elif mode == CanvasMode.VIEW_CYCLE:
             self._start_view_cycle_mode()
         elif mode == CanvasMode.OBJECT_CYCLE:
             self._start_object_cycle_mode()
+        elif mode == CanvasMode.WATERFALL:
+            self._start_waterfall_mode(start_at=start_at)
         else:
             self._start_labeled_cycle_mode()
 
@@ -1669,33 +1659,21 @@ class MainWindow(QMainWindow):
                 return parked[0][parked[1]]
         return None
 
-    def _leave_waterfall(self, mode: CanvasMode):
-        """Undo the stack - layout, visibility, labels - and keep the place.
+    def _leave_waterfall(self, mode: CanvasMode, focus: "str | None"):
+        """Undo the raw layout - layout, visibility, labels - and keep the
+        place: ``focus``, the image the run was on.
 
-        The view goes to the geography of the image the user was on in
-        the stack. Without that it stays parked over the emptied pixel
-        zone: a blank canvas, and View Cycle then found nothing "in view".
-
-        The images the waterfall switched on go off again. It used to
-        leave the whole group on, so a cycle afterwards - which hides only
-        what it switched on itself - hid nothing: overlapping images
-        showed the same top one at every step, and each step read the
-        whole group (24 loads in flight for 24 images, where a cycle
-        makes one or two). Leaving for a mode with no image of its own,
-        the one the user was on stays, so the canvas is not left empty.
+        The view goes to the geography of that image. Without that it
+        stays parked over the emptied pixel zone: a blank canvas, and View
+        Cycle then found nothing "in view". The image stays switched on,
+        as a cycle's does when it is left, so the canvas is not left empty
+        (a cycle started next hides it again when it steps on).
 
         And a cycle started next opens on that image, not wherever it
         was parked before the waterfall.
         """
-        focus = self.canvas.waterfall_layer_at_view_center()
-        self.canvas.clear_waterfall()
-        turned_on, self._waterfall_turned_on = self._waterfall_turned_on, []
-        self._waterfall_group = []
-        keep = None if mode in STEP_CYCLE_MODES else focus
-        self.layer_panel.uncheck_layers(
-            [layer_id for layer_id in turned_on if layer_id != keep])
-        self._refresh_label_markers()
-        if focus is None:
+        self._unstack_waterfall()
+        if focus is None or self.canvas.get_layer(focus) is None:
             return
         self.canvas.zoom_to_layer(focus)
         group = self.layer_panel.get_all_layers_in_selected_group()
@@ -1713,36 +1691,43 @@ class MainWindow(QMainWindow):
             if focus in queue:
                 self._cycle_parked[mode] = (queue, queue.index(focus))
 
-    def _repeat_waterfall(self):
-        """W pressed while in waterfall mode: restack when that means
-        something, stay put when it does not.
+    def _stack_waterfall(self, layer_ids: list[str]):
+        """Lay the group out raw for Waterfall, one image to be shown at a
+        time: the images of it the user has switched on go off until the
+        mode is left (_unstack_waterfall), so no other shows beside the
+        one being looked at."""
+        shown = [layer_id for layer_id in layer_ids
+                 if (layer := self.canvas.get_layer(layer_id)) is not None
+                 and layer.visible]
+        # The user's: one a cycle switched on is the cycle's to hide.
+        self._waterfall_hid = [layer_id for layer_id in shown
+                               if layer_id not in self._cycle_turned_on]
+        self.layer_panel.uncheck_layers(shown)
+        self._waterfall_group = list(layer_ids)
+        self.canvas.layout_waterfall(layer_ids)
+        # Every label onto its (now raw) image, then the georeferenced
+        # ones onto the other images that also contain them.
+        self._refresh_label_markers()
+        self._update_waterfall_projections()
 
-        It used to be ignored outright, like a stray C mid-cycle - so
-        selecting another group and pressing W left the old one stacked,
-        and after a new or opened project (which empties the stack) the
-        mode could not be started again without leaving it first.
-        """
-        if self.canvas._waterfall_active:
-            selected = self.layer_panel.get_all_layers_in_selected_group()
-            if not selected or selected == self._waterfall_group:
-                return                  # the same stack: stay where we are
-            if self.layer_panel.selected_group_is_bottom_level() is False:
-                self.statusBar.showMessage(
-                    "Waterfall needs a bottom-level group (no sub-groups) "
-                    "- the current stack is kept", 5000)
-                return
-            # Another group: put this one back as it was found, first.
-            self.canvas.clear_waterfall()
-            turned_on, self._waterfall_turned_on = (
-                self._waterfall_turned_on, [])
-            self._waterfall_group = []
-            self.layer_panel.uncheck_layers(turned_on)
-        self._start_waterfall_mode()
+    def _unstack_waterfall(self):
+        """Put the group back as Waterfall found it: on the map again, and
+        the images of it the user had switched on, on."""
+        self.canvas.clear_waterfall()
+        back, self._waterfall_hid = self._waterfall_hid, []
+        self._waterfall_group = []
+        back = [layer_id for layer_id in back
+                if self.canvas.get_layer(layer_id) is not None]
+        if back:
+            self.layer_panel.check_layers(back)
+            # The user's again, though the run switched them on in turn.
+            self._cycle_turned_on.difference_update(back)
+        self._refresh_label_markers()
 
     def _forget_waterfall(self):
-        """The layers are gone (a new or opened project), and the stack
-        with them: do not stay in a mode with nothing to show."""
-        self._waterfall_turned_on = []
+        """The layers are gone (a new or opened project), and the raw
+        layout with them: do not stay in a mode with nothing to show."""
+        self._waterfall_hid = []
         self._waterfall_group = []
         if self.canvas._mode == CanvasMode.WATERFALL:
             self._set_mode(CanvasMode.PAN)
@@ -1811,8 +1796,11 @@ class MainWindow(QMainWindow):
         self._cycle_end_view = None
         self.group_label.setText("")
 
-    def _parked_cycle_index(self, layers: list[str]) -> int | None:
-        """Where to resume in ``layers``, or None to start the cycle fresh.
+    def _parked_cycle_index(self, layers: list[str],
+                            mode: CanvasMode = CanvasMode.CYCLE
+                            ) -> int | None:
+        """Where to resume ``mode``'s run in ``layers``, or None to start
+        it fresh.
 
         Only resumes into the identical queue: change the group, or load a
         layer into it, and the parked position no longer refers to the
@@ -1820,7 +1808,7 @@ class MainWindow(QMainWindow):
         the parked queue instead - _forget_cycled_layer.) The park is
         taken: it lives from one leave to the next start.
         """
-        parked = self._cycle_parked.pop(CanvasMode.CYCLE, None)
+        parked = self._cycle_parked.pop(mode, None)
         if parked is None:
             return None
         parked_layers, parked_index = parked
@@ -1847,13 +1835,16 @@ class MainWindow(QMainWindow):
             return "labeled images", "Shift+C"
         if self.canvas._mode == CanvasMode.OBJECT_CYCLE:
             return "object", "Shift+O"
+        if self.canvas._mode == CanvasMode.WATERFALL:
+            return "waterfall", "W"
         return "group", "C"
 
     def _show_cycle_status(self, prefix: str | None = None):
         if prefix is None:
             prefix = {CanvasMode.VIEW_CYCLE: "View Cycle",
                       CanvasMode.LABELED_CYCLE: "Labeled Cycle",
-                      CanvasMode.OBJECT_CYCLE: "Object Cycle"}.get(
+                      CanvasMode.OBJECT_CYCLE: "Object Cycle",
+                      CanvasMode.WATERFALL: "Waterfall"}.get(
                           self._cycle_mode, "Cycle mode")
         position, count = self._cycle_position()
         self.statusBar.showMessage(
@@ -2013,7 +2004,9 @@ class MainWindow(QMainWindow):
 
     def _stops_for(self, layer_id: str) -> list:
         """The stops on a cycled image, in order; none with the switch
-        off, or on an image without georeferencing."""
+        off, or on an image without georeferencing - nor in Waterfall,
+        whose images are shown raw (layer.geo off) and not stopped in yet
+        (Ryan, 2026-12-05)."""
         if not self._stops_enabled():
             return []
         layer = self.canvas.get_layer(layer_id)
@@ -2774,19 +2767,28 @@ class MainWindow(QMainWindow):
         self._show_cycle_status()
 
     def _start_waterfall_mode(self, start_at: "str | None" = None):
-        """Stack the selected bottom-level group's images vertically.
+        """Step through the selected bottom-level group one image at a time,
+        each shown as its pixels are stored on disk.
 
-        All the group's images become visible and are re-laid-out top-to-bottom
-        as raw pixels; labels are re-rendered so each lands on its own image
-        (every label in the group stays visible at once) and geo labels are
-        projected onto the other images that contain them. The view starts at
-        the BOTTOM of the stack - or on ``start_at``, the image a cycle was
-        on, when that is in the group; holding Space glides up, Ctrl+Space
-        back down.
+        Asked for 2026-12-05 in place of the one long column the group used
+        to be stacked into and glided along with Space held ("the old
+        waterfall mode everybody dislikes"): this is Cycle - Space next,
+        Ctrl+Space back, the ends said, the place kept through a detour -
+        with every image raw, row 0 at the top as on disk rather than
+        turned to north-up, and the whole image framed as close as the
+        view allows. A label placed here is where its pixel is on the
+        ground by the file's georeferencing, as anywhere else. No stops at
+        objects labelled on other images (not yet - Ryan).
+
+        The group stays laid out raw while the mode lasts; the images of
+        it the user had switched on are off meanwhile. It opens on
+        ``start_at`` - the image a cycle was on - when that is in the
+        group, else where Waterfall last left this group, else at the
+        bottom of the group, where the cycles start.
         """
         # Waterfall only works on bottom-level groups: a group of groups has no
-        # single well-defined image sequence to stack. (Pan first, then the
-        # message: leaving a mode clears its status line.)
+        # single well-defined image sequence to step through. (Pan first, then
+        # the message: leaving a mode clears its status line.)
         if self.layer_panel.selected_group_is_bottom_level() is False:
             self._set_mode(CanvasMode.PAN)
             self.statusBar.showMessage(
@@ -2803,32 +2805,34 @@ class MainWindow(QMainWindow):
             self.statusBar.showMessage("No layers in selected group", 3000)
             return
 
-        # Show the whole group so the entire stack renders while gliding -
-        # remembering which of them that switches on, to switch them off
-        # again on the way out (_leave_waterfall).
-        self._waterfall_turned_on = [
-            layer_id for layer_id in layer_ids
-            if (layer := self.canvas.get_layer(layer_id)) is not None
-            and not layer.visible]
-        self._waterfall_group = list(layer_ids)
-        self.layer_panel.check_layers(layer_ids)
-        self.canvas.layout_waterfall(layer_ids)
-        # Re-place every label onto its (now stacked) image, then project geo
-        # labels onto the other images that also contain them.
-        self._refresh_label_markers()
-        self._update_waterfall_projections()
-        # Start on the image the cycle was on, else at the BOTTOM of the
-        # stack (the image the cycle modes start on), and give the canvas
-        # focus so Space glides immediately.
-        self.canvas.zoom_to_layer(
-            start_at if start_at in layer_ids else layer_ids[-1])
-        self.canvas.setFocus()
+        if (self.canvas._waterfall_active
+                and layer_ids != self._waterfall_group):
+            # Another group (W pressed again): put this one back as it was
+            # found, first.
+            self._unstack_waterfall()
+        if not self.canvas._waterfall_active:
+            self._stack_waterfall(layer_ids)
 
-        debug(f"waterfall: group '{group_name}' - "
-              f"{len(layer_ids)} images stacked")
-        self.statusBar.showMessage(
-            f"Waterfall: {len(layer_ids)} images - hold Space to glide up, "
-            "Ctrl+Space to glide down, +/- to change speed", 0)
+        self._cycle_layers = list(layer_ids)
+        self._cycle_group = list(layer_ids)
+        self._cycle_mode = CanvasMode.WATERFALL
+        resumed = self._parked_cycle_index(layer_ids, CanvasMode.WATERFALL)
+        if start_at in layer_ids:
+            index = layer_ids.index(start_at)
+        elif resumed is not None:
+            index = resumed
+        else:
+            index = len(layer_ids) - 1      # the bottom, where cycles start
+        self._cycle_at_end = False
+        self._cycle_index = index
+        layer_id = layer_ids[index]
+        self._cycle_show(layer_id)
+        position, count = self._cycle_position()
+        debug(f"waterfall: group '{group_name}' - {count} images; "
+              f"at {self._layer_name(layer_id)} [{position}/{count}]")
+        self._show_cycle_status()
+        # Keyboard focus on the canvas, so Space steps at once.
+        self.canvas.setFocus()
 
     def _cycle_to_next_layer(self):
         """Toggle off current layer, turn on and zoom to the next layer in the cycle."""

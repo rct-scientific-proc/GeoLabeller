@@ -65,7 +65,8 @@ SHORTCUT_SECTIONS = [
                     "have labels)"),
         ("Shift+O", "Object Cycle (the images the linked label under the "
                     "pointer is on, from its own)"),
-        ("W", "Waterfall mode (stack group vertically)"),
+        ("W", "Waterfall (the group one image at a time, as stored on "
+              "disk)"),
         ("R", "Ruler mode"),
     ]),
     ("Labeling (Label & Cycle modes)", [
@@ -85,7 +86,7 @@ SHORTCUT_SECTIONS = [
         ("N", "Finish this chain, start a new one"),
         ("Escape", "Exit chain-link (links are kept)"),
     ]),
-    ("Cycle Modes (Cycle / View Cycle / Labeled Cycle)", [
+    ("Cycle Modes (Cycle / View Cycle / Labeled Cycle / Waterfall)", [
         ("Space", "Next image (hides the one the cycle showed)"),
         ("Ctrl+Space", "Go back to previous layer"),
         ("Left-click", "Place label"),
@@ -94,13 +95,13 @@ SHORTCUT_SECTIONS = [
         ("Mouse wheel", "Zoom in/out"),
     ]),
     ("Waterfall Mode", [
-        ("Hold Space", "Glide up through the image stack"),
-        ("Hold Ctrl+Space", "Glide down (starts at the bottom)"),
-        ("+ / -", "Glide speed up / down"),
-        ("Left-click", "Place label (group labels stay visible)"),
-        ("Right-click label", "Label options (remove, link, describe)"),
-        ("Right-click + drag", "Pan within the stack"),
-        ("Mouse wheel", "Zoom in/out"),
+        ("W", "Start on the selected group (from its bottom image)"),
+        ("Space", "Next image, the whole of it framed"),
+        ("Ctrl+Space", "Previous image"),
+        ("Each image", "As its pixels are stored on disk: row 0 at the "
+                       "top, not turned to north-up"),
+        ("Left-click", "Place label (lat/lon from the file's "
+                       "georeferencing)"),
     ]),
     ("Measuring", [
         ("Shift + Drag", "Measure distance, without changing mode"),

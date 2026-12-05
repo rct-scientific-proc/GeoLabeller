@@ -333,18 +333,13 @@ class _Caption:
             self.item = None
 
 
-# Waterfall mode: a bottom-level group's images are stacked vertically in the
-# pixel zone (raw pixels, no reprojection) so the view can glide through them
-# like a filmstrip. Vertical gap between stacked images, in scene units.
+# Waterfall mode: a bottom-level group's images shown one at a time as their
+# pixels are stored on disk (raw, no reprojection: row 0 at the top), Space
+# stepping through them as in Cycle (2026-12-05; it was one long column the
+# view glided along until then). Each image has its own place in the pixel
+# zone, one below the other, so no two overlap - a click or a marker can only
+# ever be on the image it is drawn on. Gap between them, in scene units.
 WATERFALL_GAP = 2000.0
-# Hold-to-glide navigation: while Space (up) / Ctrl+Space (down) is held, the
-# view scrolls this many view pixels every timer tick.
-WATERFALL_GLIDE_INTERVAL_MS = 16   # ~60 fps
-WATERFALL_GLIDE_PX = 8             # view pixels per tick (~480 px/s)
-# Prefetch/retention margin while gliding: layers and tiles within this many
-# viewport heights above/below the view are loaded ahead of arrival and kept
-# resident after leaving, so gliding (and reversing) shows no pop-in gaps.
-WATERFALL_PREFETCH_VIEWPORTS = 1.5
 
 
 class CanvasMode(Enum):
@@ -354,19 +349,20 @@ class CanvasMode(Enum):
     CYCLE = auto()    # Cycle through layers in a group
     VIEW_CYCLE = auto()  # Cycle through layers visible in current view
     RULER = auto()    # Measure ground distance by dragging
-    WATERFALL = auto()  # Group's images stacked vertically; hold Space to glide
+    WATERFALL = auto()  # Group's images one at a time, as stored on disk
     LABELED_CYCLE = auto()  # Cycle the group's images that have labels
     OBJECT_CYCLE = auto()   # Cycle the images one linked object is on
 
 
-# Cycle-style modes: left click labels, right-drag pans, wheel zooms. WATERFALL
-# shares these interactions but navigates by gliding rather than stepping.
+# Cycle-style modes: left click labels, right-drag pans, wheel zooms.
 CYCLE_MODES = (CanvasMode.CYCLE, CanvasMode.VIEW_CYCLE, CanvasMode.WATERFALL,
                CanvasMode.LABELED_CYCLE, CanvasMode.OBJECT_CYCLE)
 
-# Modes that step through layers one at a time (Space advances one layer).
+# Modes that step through layers one at a time (Space advances one layer):
+# every cycle-style mode, Waterfall too since it stopped gliding (2026-12-05).
 STEP_CYCLE_MODES = (CanvasMode.CYCLE, CanvasMode.VIEW_CYCLE,
-                    CanvasMode.LABELED_CYCLE, CanvasMode.OBJECT_CYCLE)
+                    CanvasMode.LABELED_CYCLE, CanvasMode.OBJECT_CYCLE,
+                    CanvasMode.WATERFALL)
 
 # Modes where a left click places a label.
 LABELING_MODES = (CanvasMode.LABEL,) + CYCLE_MODES
@@ -2789,9 +2785,6 @@ class MapCanvas(QGraphicsView):
     # Lets the main window sync the toolbar toggle and the status bar.
     chain_link_changed = pyqtSignal(bool, str)
 
-    # Status text when the waterfall glide speed is stepped with +/-.
-    waterfall_speed_changed = pyqtSignal(str)
-
     # Signal emitted while the ruler is measuring: (is_active, message)
     ruler_changed = pyqtSignal(bool, str)
 
@@ -3091,9 +3084,10 @@ class MapCanvas(QGraphicsView):
         self._hard_negative_paths: set[str] = set()
 
         # Waterfall mode state: while active, a group's layers are re-laid-out
-        # stacked vertically in the pixel zone. Original bounds are saved so the
-        # normal layout can be restored on exit; layers that were georeferenced
-        # are switched to raw display and flipped back afterwards.
+        # one below the other in the pixel zone. Original bounds are saved so
+        # the normal layout can be restored on exit; layers that were
+        # georeferenced are switched to raw display and flipped back
+        # afterwards.
         self._waterfall_active = False
         self._waterfall_saved_bounds: dict[str, tuple] = {}
         self._waterfall_layer_order: list[str] = []
@@ -3102,16 +3096,9 @@ class MapCanvas(QGraphicsView):
         # them): list of (label_id, ellipse_item, text_item).
         self._waterfall_projection_items: list = []
         self._waterfall_infos: list = []     # what they were made from
-        # Hold-to-glide navigation timer. Direction: -1 glides up, +1 down.
-        self._waterfall_glide_dir = 0
-        # Glide speed multiplier on WATERFALL_GLIDE_PX, stepped x2 with the
-        # +/- keys while the mode is active. Kept for the whole session, so
-        # a user who likes it fast stays fast across waterfall visits.
-        self._waterfall_speed = 1.0
-        self._waterfall_glide_timer = QTimer()
-        self._waterfall_glide_timer.setInterval(WATERFALL_GLIDE_INTERVAL_MS)
-        self._waterfall_glide_timer.timeout.connect(
-            self._on_waterfall_glide_tick)
+        # The same items by the layer they are drawn on: they are shown
+        # and hidden with it, as its own labels are (one image at a time).
+        self._waterfall_projections_on: dict[str, list] = {}
 
         # Tile update timer (debounce rapid view changes)
         self._tile_update_timer = QTimer()
@@ -3408,20 +3395,22 @@ class MapCanvas(QGraphicsView):
         return easting >= PIXEL_ZONE_ORIGIN_X
 
     # ------------------------------------------------------------------
-    # Waterfall mode: stack a group's images vertically (raw pixels, no
-    # reprojection) so the view can glide through them like a filmstrip.
+    # Waterfall mode: a group's images as their pixels are stored on disk
+    # (raw, no reprojection), shown one at a time by the window's cycle.
     # ------------------------------------------------------------------
 
     def layout_waterfall(self, layer_ids: list[str]) -> float:
-        """Stack the given layers vertically (tree order, top to bottom).
+        """Lay the given layers out raw, one below the other (tree order).
 
         Georeferenced layers are switched to RAW pixel display (no reprojection
         or warping); their source CRS/geotransform is kept so a clicked pixel
         can still be mapped to lat/lon. Each layer's bounds are overwritten
-        with a stacked position in the pixel zone (originals saved for restore
-        on exit) and all images share a common left edge.
+        with its own place in the pixel zone (originals saved for restore on
+        exit), all sharing a common left edge, none overlapping. The window
+        shows one of them at a time; each layer's labels (and the labels
+        projected onto it) are shown and hidden with it.
 
-        Returns the total stack height in scene units.
+        Returns the total height of the layout in scene units.
         """
         self._waterfall_active = True
         # The stack is raw pixels in the pixel zone, so geographic waypoints
@@ -3451,6 +3440,12 @@ class MapCanvas(QGraphicsView):
                 # image - until the user panned onto that image again or
                 # ran Free Group. Tiles are cleared below regardless.
                 layer.free_data(self._scene)
+                # Where the data lies was measured on the reprojected
+                # picture: fractions of the map's rectangle, not of the
+                # stored pixels. Kept, a step framed the raw image by
+                # them - off-centre or cut short on an image with an
+                # empty edge (2026-12-05). The raw picture measures again.
+                layer._data_fraction = None
             # The stack is sized from source pixel dimensions; read them if
             # this (lazy) layer has never been opened.
             if layer._src_width <= 0 or layer._src_height <= 0:
@@ -3476,40 +3471,20 @@ class MapCanvas(QGraphicsView):
             # Old tiles were positioned from the previous bounds; drop them so
             # they rebuild at the stacked location (with raw data).
             self._clear_layer_tiles(layer)
+            # Shown raw, its labels follow its switch (a georeferenced
+            # image's labels stay on the map whether it is shown or not):
+            # those of the images not being looked at hide with them.
+            self._set_label_visibility_for_image(layer.file_path,
+                                                 layer.visible)
             self._waterfall_layer_order.append(layer_id)
             north = south - WATERFALL_GAP
         total_height = -north  # from y=0 down to the bottom of the last image
+        self._invalidate_world_rect()       # the layers have moved
         self._update_visible_tiles()
         return total_height
 
-    def waterfall_layer_at_view_center(self) -> str | None:
-        """The stacked layer the view is currently centred on, or None.
-
-        Read BEFORE clear_waterfall: the caller uses it to land the restored
-        view on the geography of the image the user was examining, instead of
-        leaving them parked over the emptied pixel-zone stack (a blank canvas
-        that also made View Cycle find nothing "in view").
-        """
-        if not self._waterfall_active or not self._waterfall_layer_order:
-            return None
-        _w, south, _e, north = self._get_view_bounds()
-        centre = (south + north) / 2.0
-        best_id, best_distance = None, float("inf")
-        for layer_id in self._waterfall_layer_order:
-            layer = self._layers.get(layer_id)
-            if layer is None or layer.bounds is None:
-                continue
-            _lw, lsouth, _le, lnorth = layer.bounds
-            if lsouth <= centre <= lnorth:
-                return layer_id
-            distance = min(abs(centre - lsouth), abs(centre - lnorth))
-            if distance < best_distance:
-                best_distance, best_id = distance, layer_id
-        return best_id
-
     def clear_waterfall(self):
         """Restore the normal layout after leaving waterfall mode."""
-        self.stop_waterfall_glide()
         self.clear_waterfall_projections()
         for layer_id, bounds in self._waterfall_saved_bounds.items():
             layer = self._layers.get(layer_id)
@@ -3522,6 +3497,7 @@ class MapCanvas(QGraphicsView):
                 layer._fully_loaded = False
                 self._cancel_layer_load(layer)
                 layer.free_data(self._scene)    # raw array, same reason
+                layer._data_fraction = None     # the raw picture's
                 # A geo image's labels stay on the map whether or not it
                 # is shown; a hide while stacked must not outlive the stack.
                 self._hidden_image_keys.discard(
@@ -3531,45 +3507,10 @@ class MapCanvas(QGraphicsView):
         self._waterfall_saved_bounds.clear()
         self._waterfall_layer_order = []
         self._waterfall_active = False
+        self._invalidate_world_rect()       # back where they were
         # Geography applies again, so waypoints come back.
         self._suppress_waypoints(False)
         self._update_visible_tiles()
-
-    def start_waterfall_glide(self, direction: int):
-        """Begin gliding the view while a nav key is held (-1 up, +1 down)."""
-        if not self._waterfall_active or direction == 0:
-            return
-        self._waterfall_glide_dir = direction
-        if not self._waterfall_glide_timer.isActive():
-            self._waterfall_glide_timer.start()
-
-    def stop_waterfall_glide(self):
-        """Stop the waterfall glide (nav key released, or mode left)."""
-        self._waterfall_glide_dir = 0
-        self._waterfall_glide_timer.stop()
-
-    # Glide speed multiplier bounds: 1/4 of the default for careful review,
-    # 8x for skimming a long stack.
-    _WATERFALL_SPEED_MIN = 0.25
-    _WATERFALL_SPEED_MAX = 8.0
-
-    def adjust_waterfall_speed(self, factor: float):
-        """Step the glide speed (x2 or x0.5 from the +/- keys), clamped."""
-        self._waterfall_speed = min(
-            self._WATERFALL_SPEED_MAX,
-            max(self._WATERFALL_SPEED_MIN, self._waterfall_speed * factor))
-        self.waterfall_speed_changed.emit(
-            f"Waterfall glide speed: {self._waterfall_speed:g}x "
-            f"(+ faster, - slower)")
-
-    def _on_waterfall_glide_tick(self):
-        """Scroll the view a small step in the current glide direction."""
-        if self._waterfall_glide_dir == 0 or not self._waterfall_active:
-            self._waterfall_glide_timer.stop()
-            return
-        step = max(1, round(WATERFALL_GLIDE_PX * self._waterfall_speed))
-        bar = self.verticalScrollBar()
-        bar.setValue(bar.value() + self._waterfall_glide_dir * step)
 
     def _scene_to_web(self, scene_pt: QPointF) -> tuple[float, float]:
         """Convert a scene point to Web Mercator (easting, northing).
@@ -3693,21 +3634,13 @@ class MapCanvas(QGraphicsView):
         return amount if unit == "m" else 0.0
 
     def _effective_cull_bounds(self) -> tuple[float, float, float, float]:
-        """View bounds used for layer/tile culling decisions.
+        """View bounds used for layer/tile culling decisions: the viewport.
 
-        Normally the exact viewport. In waterfall mode the bounds are inflated
-        vertically by WATERFALL_PREFETCH_VIEWPORTS viewport heights in both
-        directions, which does two things while gliding:
-        - prefetch: the next images start loading before they scroll on-screen;
-        - retention: images just scrolled past keep their tiles, so reversing
-          direction shows them instantly instead of re-loading.
+        (Waterfall inflated them by viewports above and below while it
+        glided along its column of images; it steps one image at a time
+        since 2026-12-05, its neighbours read ahead as a cycle's are.)
         """
-        west, south, east, north = self._get_view_bounds()
-        if self._waterfall_active:
-            margin = (north - south) * WATERFALL_PREFETCH_VIEWPORTS
-            south -= margin
-            north += margin
-        return (west, south, east, north)
+        return self._get_view_bounds()
 
     def _update_visible_tiles(self):
         """Load tiles that are visible, unload tiles that aren't."""
@@ -3984,15 +3917,14 @@ class MapCanvas(QGraphicsView):
         grid_transform, grid_w, grid_h = grid
 
         view = self._effective_cull_bounds()
-        if not self._waterfall_active:
-            # A quarter-viewport margin on every side: tiles a small pan is
-            # about to need start reading early, and tiles it just left stay
-            # instead of being discarded at the exact edge and re-read the
-            # moment the pan reverses. (Waterfall already carries its own,
-            # much larger, vertical margin.)
-            mx = (view[2] - view[0]) * 0.25
-            my = (view[3] - view[1]) * 0.25
-            view = (view[0] - mx, view[1] - my, view[2] + mx, view[3] + my)
+        # A quarter-viewport margin on every side: tiles a small pan is
+        # about to need start reading early, and tiles it just left stay
+        # instead of being discarded at the exact edge and re-read the
+        # moment the pan reverses. (Never in Waterfall: its raw layout
+        # has no geographic tile grid - _uses_detail_tiles.)
+        mx = (view[2] - view[0]) * 0.25
+        my = (view[3] - view[1]) * 0.25
+        view = (view[0] - mx, view[1] - my, view[2] + mx, view[3] + my)
         wanted = set()
         for tx, ty in tiles_for_bounds(grid_transform, grid_w, grid_h, view,
                                        DETAIL_TILE_SIZE):
@@ -4627,9 +4559,10 @@ class MapCanvas(QGraphicsView):
 
         Restarting the timer on every call - the previous behaviour - meant a
         source of events faster than 50ms kept it from EVER firing: the
-        waterfall glide ticks the scrollbar every 16ms, so a held Space key
-        dispatched no loads at all and the user glided into blank rows while
-        both pools sat idle. Arming only when idle turns the trailing debounce
+        waterfall glide (removed 2026-12-05) ticked the scrollbar every 16ms,
+        so a held Space key dispatched no loads at all and the user glided
+        into blank rows while both pools sat idle; a drag or a held key can
+        do the same. Arming only when idle turns the trailing debounce
         into a throttle: bursts still coalesce, but sustained motion gets an
         update every 50ms.
         """
@@ -4680,6 +4613,8 @@ class MapCanvas(QGraphicsView):
             # For non-geo layers, toggle associated label markers
             if not layer.geo:
                 self._set_label_visibility_for_image(layer.file_path, visible)
+            # ...and in Waterfall, the labels projected onto it too.
+            self._show_projections_on(layer_id, visible)
             # Which of an object's labels is drawn may follow (2.9.2).
             self._schedule_marker_pass()
             # Force viewport update to ensure cursor appears on top of tiles
@@ -5215,27 +5150,15 @@ class MapCanvas(QGraphicsView):
     def _world_scene_rect(self) -> QRectF:
         """Outer bound the pannable area is clamped to.
 
-        Normally this is the full Web Mercator + pixel-zone extent (so you can
-        pan freely into empty space well beyond the loaded imagery), expanded
-        to include any loaded layers. In waterfall mode it is just the stacked
-        images plus a small margin, so panning stays within the stack while
-        zooming is unaffected.
+        The full Web Mercator + pixel-zone extent (so you can pan freely
+        into empty space well beyond the loaded imagery), expanded to
+        include any loaded layers - in Waterfall too. It was clamped to the
+        stack of images there while the mode glided along it; one image at
+        a time (2026-12-05), that clamp no taller than the view of a short
+        group took the vertical scrollbar away just after a step's fit,
+        widening the view - the image framed loosely and off-centre, and
+        the refit to its data taken for a move of the user's.
         """
-        if self._waterfall_active and self._waterfall_layer_order:
-            rect = None
-            for layer_id in self._waterfall_layer_order:
-                layer = self._layers.get(layer_id)
-                if layer is None or layer.bounds is None:
-                    continue
-                west, south, east, north = layer.bounds
-                r = QRectF(west, -north, east - west, north - south)
-                rect = r if rect is None else rect.united(r)
-            if rect is not None:
-                mx = rect.width() * 0.05
-                my = rect.height() * 0.02
-                return self._world_rect_to_scene(
-                    rect.adjusted(-mx, -my, mx, my))
-
         cached = self._world_rect_cache
         if cached is not None and cached[0] == len(self._layers):
             # The count is belt and braces: an explicit invalidation covers
@@ -5248,8 +5171,16 @@ class MapCanvas(QGraphicsView):
                 if layer.bounds is None:
                     continue
                 west, south, east, north = layer.bounds
+                # With the layer's own size of room round it: one at the
+                # edge of the area is still centred when framed whole -
+                # a Waterfall group laid out deeper than the base area
+                # (2026-12-05) was framed with its last image pushed to
+                # the bottom of the view. Inside the base it changes
+                # nothing.
+                room = max(east - west, north - south)
                 rect = rect.united(
-                    QRectF(west, -north, east - west, north - south))
+                    QRectF(west - room, -north - room,
+                           east - west + 2 * room, north - south + 2 * room))
             self._world_rect_cache = (len(self._layers), QRectF(rect))
         # _world_rect_base and layer bounds are in world coords; the clamp is
         # used in scene coords, so shift by the floating origin.
@@ -5450,9 +5381,6 @@ class MapCanvas(QGraphicsView):
         """Set the canvas interaction mode."""
         # Switching modes ends any in-progress ruler measurement.
         self._clear_ruler()
-        # Leaving waterfall stops any active glide immediately.
-        if mode != CanvasMode.WATERFALL:
-            self.stop_waterfall_glide()
         # Chain linking only makes sense while labels are clickable.
         if mode not in LABELING_MODES and self._chain_link_active:
             self.set_chain_link_mode(False)
@@ -5795,19 +5723,6 @@ class MapCanvas(QGraphicsView):
             # ruler mode or Shift+drag) and the go-to crosshair.
             self._clear_ruler()
             self.clear_location_marker()
-        elif event.key() == Qt.Key_Space and self._mode == CanvasMode.WATERFALL:
-            # Hold Space to glide the view up the stack, Ctrl+Space to glide
-            # back down. Ignore auto-repeat so the glide runs continuously from
-            # physical press to release.
-            if not event.isAutoRepeat():
-                direction = 1 if (event.modifiers() & Qt.ControlModifier) else -1
-                self.start_waterfall_glide(direction)
-        elif (event.key() in (Qt.Key_Plus, Qt.Key_Equal)
-                and self._mode == CanvasMode.WATERFALL):
-            self.adjust_waterfall_speed(2.0)
-        elif (event.key() in (Qt.Key_Minus, Qt.Key_Underscore)
-                and self._mode == CanvasMode.WATERFALL):
-            self.adjust_waterfall_speed(0.5)
         elif event.key() == Qt.Key_Space and self._mode in STEP_CYCLE_MODES:
             if event.modifiers() & Qt.ControlModifier:
                 # Ctrl+Space: go backwards
@@ -5819,15 +5734,10 @@ class MapCanvas(QGraphicsView):
             super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        """Stop the waterfall glide when the Space key is physically released."""
+        """Ctrl let go ends the hover snippet."""
         if event.key() == Qt.Key_Control:
             self._hover_end()           # the hover snippet needs Ctrl held
-        if (self._mode == CanvasMode.WATERFALL
-                and event.key() == Qt.Key_Space
-                and not event.isAutoRepeat()):
-            self.stop_waterfall_glide()
-        else:
-            super().keyReleaseEvent(event)
+        super().keyReleaseEvent(event)
 
     def _web_mercator_to_wgs84(
             self, x: float, y: float) -> tuple[float, float]:
@@ -6491,11 +6401,13 @@ class MapCanvas(QGraphicsView):
 
         In the normal (geographic) canvas a label sits at one lat/lon, so it
         naturally appears "on" every overlapping image. The waterfall pulls
-        those images apart vertically, so this restores the effect: each label
-        with a real lat/lon is drawn on every OTHER stacked, georeferenced
-        image whose pixel bounds contain that position - rendered exactly like
-        a normal label and hit-testable as its source label (so the standard
-        context menu / link flow applies).
+        those images apart, so this restores the effect: each label with a
+        real lat/lon is drawn on every OTHER stacked, georeferenced image
+        whose pixel bounds contain that position - rendered exactly like a
+        normal label and hit-testable as its source label (so the standard
+        context menu / link flow applies). They are shown only while the
+        image they are drawn on is (set_layer_visibility): one at a time
+        since 2026-12-05, as the images are.
 
         label_infos: list of (label_id, lon, lat, class_name, color,
         source_image_path, ring_color) tuples.
@@ -6540,13 +6452,13 @@ class MapCanvas(QGraphicsView):
                            max(lons) + pad, max(lats) + pad)
             except Exception:
                 box = None      # no box: fall back to testing every label
-            candidates.append((layer, box))
+            candidates.append((layer_id, layer, box))
 
         for (label_id, lon, lat, class_name, color, source_path,
              ring_color) in label_infos:
             if self.marker_role(label_id) != ROLE_FULL:
                 continue
-            for layer, box in candidates:
+            for layer_id, layer, box in candidates:
                 if layer.file_path == source_path:
                     continue
                 if box is not None and not (box[0] <= lon <= box[2]
@@ -6573,6 +6485,18 @@ class MapCanvas(QGraphicsView):
                 text.build(self._caption_font)
                 self._waterfall_projection_items.append(
                     (label_id, ellipse, text))
+                self._waterfall_projections_on.setdefault(
+                    layer_id, []).append((ellipse, text))
+        for layer_id in self._waterfall_projections_on:
+            layer = self._layers.get(layer_id)
+            self._show_projections_on(layer_id,
+                                      layer is not None and layer.visible)
+
+    def _show_projections_on(self, layer_id: str, visible: bool):
+        """Show or hide the labels projected onto one stacked image."""
+        for ellipse, text in self._waterfall_projections_on.get(layer_id, ()):
+            ellipse.setVisible(visible)
+            text.setVisible(visible)
 
     def clear_waterfall_projections(self):
         """Remove all projected label markers."""
@@ -6580,6 +6504,7 @@ class MapCanvas(QGraphicsView):
             self._scene.removeItem(ellipse)
             text.drop(self._scene)
         self._waterfall_projection_items = []
+        self._waterfall_projections_on = {}
         self._waterfall_infos = []
 
     def remove_label_marker(self, label_id: int):
