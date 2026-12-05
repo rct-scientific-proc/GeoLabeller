@@ -19,6 +19,9 @@ is now its CLUMP: the tightest group holding at least half its views,
 with any others near that group (_clump) - stray views count for nothing,
 neither where the stop is nor how wide.
 
+2026-12-05: an object knows its class (class_name: the class most of its
+labels have), so the Class box can take it at a stop.
+
 This module is the bookkeeping, free of Qt: every object's place on the
 ground, the views that agree on it, and which objects lie on a layer.
 Places are Web Mercator metres, the map's own units.
@@ -78,6 +81,9 @@ class KnownObject:
     paths: frozenset        # path_key of every image it is labelled on
     classes: frozenset
     name: str               # "vessel 'convoy lead'"
+    # The class most of its labels have; of two as common, the class of
+    # the label it is named by (the first).
+    class_name: str = ""
 
     def place_of(self, label_id: int) -> "tuple[float, float] | None":
         for member, x, y in self.places:
@@ -163,9 +169,11 @@ def object_from(object_id: str, members: list) -> "KnownObject | None":
     """``members``: (label, image) pairs of one object. None when none of
     them has a place on the ground."""
     places, paths, classes, name = [], set(), set(), ""
+    counts: dict = {}           # class -> labels, in the order first met
     for label, image in members:
         paths.add(path_key(image.path))
         classes.add(label.class_name)
+        counts[label.class_name] = counts.get(label.class_name, 0) + 1
         if not name:
             name = label.class_name + (
                 f" '{label.group_id}'" if label.group_id else "")
@@ -185,8 +193,11 @@ def object_from(object_id: str, members: list) -> "KnownObject | None":
         cx -= WORLD_WIDTH
     clump = tuple((x - WORLD_WIDTH if x > WORLD_WIDTH / 2 else x, y)
                   for x, y in clump)
+    # max() keeps the first of equals: the class first met, the name's.
+    class_name = max(counts, key=counts.get)
     return KnownObject(object_id, cx, cy, tuple(places), clump,
-                       frozenset(paths), frozenset(classes), name)
+                       frozenset(paths), frozenset(classes), name,
+                       class_name)
 
 
 class ObjectIndex:

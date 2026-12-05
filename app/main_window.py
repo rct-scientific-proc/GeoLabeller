@@ -1226,8 +1226,9 @@ class MainWindow(QMainWindow):
         self.stop_at_objects_action.setStatusTip(
             "Cycle, View Cycle and Labeled Cycle stop at each object other "
             "images' labels put on the image and not labelled on it yet, "
-            "zoomed to it, before the next image; Object Cycle also visits "
-            "the images that cover its object")
+            "zoomed to it with the Class box on its class, then show the "
+            "whole image before the next; Object Cycle also visits the "
+            "images that cover its object")
         self.stop_at_objects_action.toggled.connect(self._set_stops_wanted)
         cycling_menu.addAction(self.stop_at_objects_action)
         self.link_to_stop_action = QAction(
@@ -1786,8 +1787,12 @@ class MainWindow(QMainWindow):
         if 0 <= self._stop_index < len(self._stops):
             self._stop_resume = (self._cycle_shown,
                                  self._stops[self._stop_index].obj.object_id)
+        elif self._at_whole_view():
+            self._stop_resume = (self._cycle_shown, None)
         self._stops, self._stop_index = [], -1
         self._stop_scale_set = None
+        # Out of the cycle, the Class box is the user's own again.
+        self._restore_own_class()
         self._cycle_direction = -1
         mode = self._cycle_mode
         if self._cycle_layers and self._cycle_index >= 0 and mode is not None:
@@ -1891,7 +1896,8 @@ class MainWindow(QMainWindow):
 
     def _cycle_zoom_to(self, layer_id: str):
         """Zoom to a cycled layer - to its first stop when it has stops
-        (its last, arriving backwards), else the whole of its data."""
+        (arriving backwards, its whole-image look, else its last stop),
+        else the whole of its data."""
         # A measurement belongs to the image it was taken on; leaving that
         # image behind should not leave the line hanging over the next one.
         self.canvas.clear_ruler()
@@ -1899,8 +1905,10 @@ class MainWindow(QMainWindow):
         resume, self._stop_resume = self._stop_resume, None
         if self._stops:
             self._stop_index = (0 if self._cycle_direction < 0
-                                else len(self._stops) - 1)
+                                else self._last_stop_index())
             if resume is not None and resume[0] == layer_id:
+                if resume[1] is None:       # left at the whole-image look
+                    self._stop_index = self._last_stop_index()
                 for index, stop in enumerate(self._stops):
                     if stop.obj.object_id == resume[1]:
                         self._stop_index = index
@@ -1908,6 +1916,7 @@ class MainWindow(QMainWindow):
         else:
             self._stop_index = -1
             self._stop_scale_set = None
+            self._restore_own_class()
             # At once: a step is one event, not motion to be coalesced, and
             # its image is normally in memory already (the prefetch below).
             self.canvas.zoom_to_layer(layer_id, immediate=True)
@@ -1931,7 +1940,17 @@ class MainWindow(QMainWindow):
     # Source pixels across the view's shorter side at a stop, until the
     # user zooms at one: then their zoom is kept for the stops after.
     _STOP_PIXELS = 192
-    _stop_resume = None         # (layer_id, object_id) a detour left
+    # (layer_id, object_id) a detour left; object_id None for the
+    # whole-image look.
+    _stop_resume = None
+    # The Class box at a stop takes the object's class (2026-12-05).
+    # _own_class is the class the user chose (a key, the box) - the box
+    # is theirs again away from a stop; _class_switched says the box
+    # shows a class a stop chose; _class_by_cycle is set while the window
+    # itself fills or sets the box, so that is no choice of the user's.
+    _own_class = None
+    _class_switched = False
+    _class_by_cycle = False
 
     @staticmethod
     def _cycle_flag(key: str, default: bool) -> bool:
@@ -2027,11 +2046,25 @@ class MainWindow(QMainWindow):
                 / max(1, min(viewport.width(), viewport.height())))
 
     def _go_to_stop(self, layer_id: str | None = None):
-        """Zoom to the stop the run is at. (2.10.8 ringed where each other
-        image put its object as well; users found the rings overwhelming,
-        and those labels are drawn as markers anyway - 2.10.9.)"""
-        layer = self.canvas.get_layer(layer_id or self._cycle_shown)
-        if layer is None or not 0 <= self._stop_index < len(self._stops):
+        """Zoom to the stop the run is at, the Class box taking its
+        object's class - or, past the last object, to the whole image.
+        (2.10.8 ringed where each other image put its object as well;
+        users found the rings overwhelming, and those labels are drawn as
+        markers anyway - 2.10.9.)"""
+        layer_id = layer_id or self._cycle_shown
+        layer = self.canvas.get_layer(layer_id)
+        if layer is None:
+            return
+        if self._at_whole_view():
+            # Asked for 2026-12-05: after the image's objects, one more
+            # Space frames the whole image as if it had none, to look for
+            # anything the zoomed-in stops kept out of sight. Its zoom is
+            # no zoom at a stop, so nothing is learned from it.
+            self._stop_scale_set = None
+            self._restore_own_class()
+            self.canvas.zoom_to_layer(layer_id, immediate=True)
+            return
+        if not 0 <= self._stop_index < len(self._stops):
             return
         stop = self._stops[self._stop_index]
         viewport = self.canvas.viewport()
@@ -2040,6 +2073,56 @@ class MainWindow(QMainWindow):
                                  viewport.width(), viewport.height()),
             immediate=True)
         self._stop_scale_set = self.canvas._scene_units_per_pixel()
+        self._follow_object_class(stop.obj)
+
+    def _whole_view_index(self) -> "int | None":
+        """The stop index of the whole-image look that follows an image's
+        objects (one past the last), or None where there is none: an image
+        without stops, or Object Cycle - its every stop is the one object,
+        and a look round each image is not what it is for."""
+        if not self._stops or self._cycle_mode == CanvasMode.OBJECT_CYCLE:
+            return None
+        return len(self._stops)
+
+    def _at_whole_view(self) -> bool:
+        whole = self._whole_view_index()
+        return whole is not None and self._stop_index == whole
+
+    def _last_stop_index(self) -> int:
+        """The image's last step: its whole-image look, else its last
+        object."""
+        whole = self._whole_view_index()
+        return whole if whole is not None else len(self._stops) - 1
+
+    def _set_class_by_cycle(self, name: str):
+        self._class_by_cycle = True
+        try:
+            self.class_combo.setCurrentText(name)
+        finally:
+            self._class_by_cycle = False
+
+    def _follow_object_class(self, obj):
+        """At a stop the Class box takes the object's class (2026-12-05):
+        a label placed there is of the object - and, of its class, links
+        to it. A class the project no longer has is left alone."""
+        name = obj.class_name
+        if not name or name not in self.project.classes:
+            return
+        if self.class_combo.currentText() != name:
+            self._set_class_by_cycle(name)
+        self._class_switched = name != self._own_class
+
+    def _restore_own_class(self):
+        """Away from an object - the whole-image look, an image without
+        stops, the cycle left - the box is the user's own class again, so
+        something else spotted there is not labelled as the last object."""
+        if not self._class_switched:
+            return
+        self._class_switched = False
+        own = self._own_class
+        if (own and own in self.project.classes
+                and self.class_combo.currentText() != own):
+            self._set_class_by_cycle(own)
 
     def _learn_stop_zoom(self):
         """Leaving a stop: a zoom the user changed there is how close they
@@ -2056,7 +2139,7 @@ class MainWindow(QMainWindow):
         shown; False when the step leaves the image."""
         self._learn_stop_zoom()
         index = self._stop_index + step
-        if self._stop_index < 0 or not 0 <= index < len(self._stops):
+        if self._stop_index < 0 or not 0 <= index <= self._last_stop_index():
             return False
         self._cycle_direction = -step
         self._stop_index = index
@@ -2070,6 +2153,8 @@ class MainWindow(QMainWindow):
     def _stop_status(self) -> str:
         """" - object 2/4: vessel 'convoy lead', labelled on 3 other
         images" for the status bar, or nothing away from a stop."""
+        if self._at_whole_view():
+            return " - the whole image, for anything the stops missed"
         if not 0 <= self._stop_index < len(self._stops):
             return ""
         stop = self._stops[self._stop_index]
@@ -2837,18 +2922,31 @@ class MainWindow(QMainWindow):
     def _on_class_changed(self, class_name: str):
         """Handle class selection change."""
         self.canvas.set_current_class(class_name)
+        if not self._class_by_cycle:
+            # The user's choice: what the box comes back to away from a
+            # cycle's stop (2026-12-05).
+            self._own_class = class_name
+            self._class_switched = False
 
     def _update_class_combo(self):
         """Update the class combo box with current classes."""
         current = self.class_combo.currentText()
-        self.class_combo.clear()
-        self.class_combo.addItems(self.project.classes)
+        # A refill passes through other classes on the way: none of them
+        # is the user's choice.
+        self._class_by_cycle = True
+        try:
+            self.class_combo.clear()
+            self.class_combo.addItems(self.project.classes)
 
-        # Restore selection if possible
-        if current in self.project.classes:
-            self.class_combo.setCurrentText(current)
-        elif self.project.classes:
-            self.class_combo.setCurrentIndex(0)
+            # Restore selection if possible
+            if current in self.project.classes:
+                self.class_combo.setCurrentText(current)
+            elif self.project.classes:
+                self.class_combo.setCurrentIndex(0)
+        finally:
+            self._class_by_cycle = False
+        if not self._class_switched:
+            self._own_class = self.class_combo.currentText()
 
         # Where else a class can be chosen for an existing label.
         self.canvas.class_names = list(self.project.classes)
