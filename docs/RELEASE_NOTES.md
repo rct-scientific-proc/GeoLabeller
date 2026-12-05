@@ -2,6 +2,48 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.4 (2026-12-05) - Waterfall, one image at a time
+
+Waterfall (W) has been rebuilt. Instead of stacking the group's images
+into one long column to glide along, it now shows the selected group
+one image at a time and steps through it the way Cycle does:
+
+- Space shows the next image and Ctrl+Space the previous one, in the
+  same order as Cycle. The status bar counts the images; after the last
+  one, W starts the group again.
+- Only the image being looked at is shown. Images of the group you had
+  switched on are hidden while Waterfall lasts, and switched back on
+  when you leave it.
+- Each image is framed whole, as large as the window allows.
+- Waterfall opens on the image a cycle was showing, if it is in the
+  group; otherwise where you last left Waterfall in that group.
+
+Each image is shown as its pixels are stored in the file: the first row
+at the top and the first column on the left, without turning it
+north-up as the map does. An image stored south-up appears the other
+way up from the map, and a rotated image appears square-on.
+
+Labels placed in Waterfall land on the ground as they do anywhere else:
+a label's latitude and longitude are those of the same spot on the map,
+in the project, the saved file and the exports. Labels placed on other
+images are drawn where their ground falls on the image shown.
+
+The glide (Space held to scroll, + and - to change its speed) has gone
+with the column. Waterfall does not stop at objects labelled on other
+images: View > Cycling > Stop at Objects Labelled on Other Images
+applies to the cycles only. Help > How-To and Help > Keyboard Shortcuts
+describe the new Waterfall.
+
+Also fixed:
+
+- The ruler down the left of the map showed latitudes beside images
+  that have no georeferencing, where its heights are rows of pixels.
+  It is now left blank there, as the ruler along the top already was.
+- After leaving Waterfall, Cycle and Zoom to Layer could frame an image
+  with an empty (no-data) border by where its data lies in the file
+  rather than on the map - off to one side for an image stored
+  south-up or rotated. They frame its data on the map again.
+
 ## 2.11.3 (2026-12-05)
 
 Find Candidates has been removed: Labels > Find Candidates... and its
