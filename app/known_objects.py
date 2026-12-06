@@ -96,11 +96,17 @@ class KnownObject:
 class Stop:
     """Where a cycle stops on an image: the object, and the place to look
     - its label there when it has one (Object Cycle), else where the
-    other images put it."""
+    other images put it.
+
+    On the map x, y are Web Mercator metres. On an image Waterfall shows
+    as stored (2026-12-06) they are its own place in the scene, and
+    ``around`` holds the object's clump there too: the stored pixels may
+    lie turned to the map, so the clump's spread is measured as shown."""
     obj: KnownObject
     x: float
     y: float
     labelled_here: bool = False
+    around: "tuple | None" = None
 
 
 def _median_x(xs: list) -> list:
@@ -238,19 +244,33 @@ class ObjectIndex:
 
 
 def stops_on(index: ObjectIndex, bounds, wraps: bool, image_path: str,
-             has_data) -> list:
+             has_data, to_image=None) -> list:
     """The stops on an image: the objects whose place lies on it - on its
     data, ``has_data(obj, x, y)`` says, with x as drawn on the layer -
     and that are not labelled on it yet. North to south, then west to
-    east, so a run of stops reads down the image."""
+    east, so a run of stops reads down the image.
+
+    ``bounds`` is the image's ground on the map. For an image shown as
+    stored (Waterfall), ``to_image(x, y)`` gives a map place's place on
+    it as shown, or None: the stops, and the data asked, are there - and
+    read down the image as shown, its top row first."""
     here = path_key(image_path)
     stops = []
     for obj in index.within(bounds, wraps):
         if here in obj.paths:
             continue
         x = x_on(bounds, wraps, obj.x)
-        if has_data(obj, x, obj.y):
-            stops.append(Stop(obj, x, obj.y))
+        if to_image is None:
+            if has_data(obj, x, obj.y):
+                stops.append(Stop(obj, x, obj.y))
+            continue
+        place = to_image(x, obj.y)
+        if place is None or not has_data(obj, *place):
+            continue
+        around = tuple(point for point in (
+            to_image(x_on(bounds, wraps, cx), cy) for cx, cy in obj.clump)
+            if point is not None)
+        stops.append(Stop(obj, place[0], place[1], around=around))
     stops.sort(key=lambda stop: (-stop.y, stop.x))
     return stops
 
@@ -265,7 +285,8 @@ def window(stop: Stop, floor_scale: float, view_w: int, view_h: int,
     looked at there."""
     view_w, view_h = max(1, view_w), max(1, view_h)
     reach = 0.0
-    for x, y in (() if stop.labelled_here else stop.obj.clump):
+    clump = stop.obj.clump if stop.around is None else stop.around
+    for x, y in (() if stop.labelled_here else clump):
         dx = x - stop.x
         if abs(dx) > WORLD_WIDTH / 2:       # the far side of 180 degrees
             dx -= math.copysign(WORLD_WIDTH, dx)

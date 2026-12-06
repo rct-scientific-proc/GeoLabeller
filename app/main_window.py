@@ -394,8 +394,9 @@ class MainWindow(QMainWindow):
         # Stops at objects other images' labels put on the image shown
         # (2.10.8, View > Cycling; app/known_objects.py): the image's
         # stops, the one the view is at (-1: none, the image framed), the
-        # zoom the user chose at a stop (metres a screen pixel) and the
-        # zoom the last stop set, to tell a change of the user's from it.
+        # zoom the user chose at a stop (map metres a screen pixel, in
+        # Waterfall too) and the zoom the last stop set (the scene's
+        # units), to tell a change of the user's from it.
         self._stops: list = []
         self._stop_index = -1
         self._stop_zoom: float | None = None
@@ -1224,8 +1225,9 @@ class MainWindow(QMainWindow):
         self.stop_at_objects_action.setChecked(
             self._cycle_flag(self._STOPS_KEY, False))
         self.stop_at_objects_action.setStatusTip(
-            "Cycle, View Cycle and Labeled Cycle stop at each object other "
-            "images' labels put on the image and not labelled on it yet, "
+            "Cycle, View Cycle, Labeled Cycle and Waterfall stop at each "
+            "object other images' labels put on the image and not labelled "
+            "on it yet, "
             "zoomed to it with the Class box on its class, then show the "
             "whole image before the next; Object Cycle also visits the "
             "images that cover its object")
@@ -2056,8 +2058,14 @@ class MainWindow(QMainWindow):
         if known is None:
             known = layer.data_at(x, y)
             if known is None:
-                lon, lat = known_objects.to_lonlat(x, y)
-                probe = read_values(layer.file_path, lon, lat, False)
+                if layer.geo:
+                    lon, lat = known_objects.to_lonlat(x, y)
+                    probe = read_values(layer.file_path, lon, lat, False)
+                else:
+                    # Shown as stored (Waterfall): (x, y) is its place
+                    # there, the file asked at that pixel.
+                    column, row = layer.scene_to_pixel(x, y)
+                    probe = read_values(layer.file_path, column, row, True)
                 known = probe is not None and any(
                     value is not None for value in probe.values)
             self._stop_data[key] = known
@@ -2065,14 +2073,16 @@ class MainWindow(QMainWindow):
 
     def _stops_for(self, layer_id: str) -> list:
         """The stops on a cycled image, in order; none with the switch
-        off, or on an image without georeferencing - nor in Waterfall,
-        whose images are shown raw (layer.geo off) and not stopped in yet
-        (Ryan, 2026-12-05)."""
+        off, or on an image without georeferencing. In Waterfall an image
+        is shown as stored, and its stops are where its own pixels have
+        the objects' ground (2026-12-06)."""
         if not self._stops_enabled():
             return []
         layer = self.canvas.get_layer(layer_id)
-        if layer is None or not layer.geo or layer.bounds is None:
+        if layer is None or layer.bounds is None:
             return []
+        if not layer.geo:
+            return self._stops_as_stored(layer_id, layer)
         index = self._known_objects()
         if self._cycle_mode == CanvasMode.OBJECT_CYCLE:
             obj = index.by_id.get(self._object_cycle_object)
@@ -2088,11 +2098,69 @@ class MainWindow(QMainWindow):
             index, layer.bounds, layer._wraps, layer.file_path,
             lambda obj, x, y: self._on_data(layer_id, layer, obj, x, y))
 
+    def _stops_as_stored(self, layer_id: str, layer) -> list:
+        """The stops on an image Waterfall shows as stored (asked for
+        2026-12-05, held until a label placed there was shown to carry
+        the right latitude and longitude; started 2026-12-06). The same
+        objects as on the map - found by the image's ground there - each
+        put where the file's georeferencing has its ground among the
+        stored pixels, its clump too: the stored rows may lie turned to
+        the map, so the spread is measured as shown. An image without
+        georeferencing has no ground, and no stops."""
+        ground = self.canvas._waterfall_saved_bounds.get(layer_id)
+        if (ground is None or layer_id not in self.canvas._waterfall_was_geo
+                or layer._src_transform is None or layer._src_crs is None):
+            return []
+        west, _south, _east, north = layer.bounds
+
+        def to_image(x: float, y: float):
+            lon, lat = known_objects.to_lonlat(x, y)
+            try:
+                column, row = layer.latlon_to_pixel(lon, lat)
+            except Exception:       # noqa: BLE001 - no place, no stop
+                return None
+            if not (math.isfinite(column) and math.isfinite(row)):
+                return None
+            return (west + column * PIXEL_ZONE_SCALE,
+                    north - row * PIXEL_ZONE_SCALE)
+
+        return known_objects.stops_on(
+            self._known_objects(), ground, layer._wraps, layer.file_path,
+            lambda obj, x, y: self._on_data(layer_id, layer, obj, x, y),
+            to_image=to_image)
+
+    def _map_metres_per_unit(self, layer) -> "float | None":
+        """Map metres (Web Mercator, the map's own unit) across one scene
+        unit of an image Waterfall shows as stored - by a pixel at its
+        middle - or None without georeferencing. The zoom kept at stops
+        is the map's, so one chosen in Cycle holds in Waterfall and back:
+        the same ground across the view."""
+        width, height = layer._src_width, layer._src_height
+        if width <= 0 or height <= 0:
+            return None
+        middle = (width / 2.0, height / 2.0)
+        try:
+            places = [layer.pixel_to_latlon(*pixel) for pixel in (
+                middle, (middle[0] + 1, middle[1]),
+                (middle[0], middle[1] + 1))]
+        except Exception:           # noqa: BLE001
+            return None
+        if any(place is None for place in places):
+            return None
+        here, across, down = [known_objects.to_mercator(*place)
+                              for place in places]
+        pixel = math.sqrt(math.dist(here, across) * math.dist(here, down))
+        return pixel / PIXEL_ZONE_SCALE if pixel > 0 else None
+
     def _stop_floor(self, layer) -> float:
-        """Metres a screen pixel at a stop: the user's own zoom at a stop
-        before, else _STOP_PIXELS of the image across the view."""
+        """Scene units a screen pixel at a stop: the user's own zoom at a
+        stop before, else _STOP_PIXELS of the image across the view."""
         if self._stop_zoom is not None:
-            return self._stop_zoom
+            if layer.geo:
+                return self._stop_zoom
+            metres = self._map_metres_per_unit(layer)
+            if metres:
+                return self._stop_zoom / metres
         west, _south, east, _north = layer.bounds
         pixel = (east - west) / max(1, layer._src_width or 1)
         viewport = self.canvas.viewport()
@@ -2224,6 +2292,13 @@ class MainWindow(QMainWindow):
         now = self.canvas._scene_units_per_pixel()
         if now > 0 and abs(now - self._stop_scale_set) > (
                 0.02 * self._stop_scale_set):
+            layer = self.canvas.get_layer(self._cycle_shown)
+            if layer is not None and not layer.geo:
+                # Kept as the map's metres, whichever mode it was set in.
+                metres = self._map_metres_per_unit(layer)
+                if not metres:
+                    return
+                now *= metres
             self._stop_zoom = now
 
     def _step_stop(self, step: int) -> bool:
@@ -2891,8 +2966,9 @@ class MainWindow(QMainWindow):
         with every image raw, row 0 at the top as on disk rather than
         turned to north-up, and the whole image framed as close as the
         view allows. A label placed here is where its pixel is on the
-        ground by the file's georeferencing, as anywhere else. No stops at
-        objects labelled on other images (not yet - Ryan).
+        ground by the file's georeferencing, as anywhere else. With View >
+        Cycling's switch on it stops at the objects other images labelled,
+        as Cycle does (2026-12-06; _stops_as_stored).
 
         The group stays laid out raw while the mode lasts; the images of
         it the user had switched on are off meanwhile. It opens on
@@ -2937,6 +3013,12 @@ class MainWindow(QMainWindow):
             index = resumed
         else:
             index = len(layer_ids) - 1      # the bottom, where cycles start
+        if start_at not in layer_ids and resumed is None:
+            # A fresh run, at its first image's first stop - not a stop a
+            # run before was left at (_start_afresh). From a cycle on one
+            # of the group's images, that cycle's stop is kept: the same
+            # object, shown as stored.
+            self._start_afresh()
         self._cycle_at_end = False
         self._cycle_index = index
         layer_id = layer_ids[index]
