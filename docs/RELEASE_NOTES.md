@@ -2,6 +2,33 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.6 (2026-12-06) - Object stops in Waterfall
+
+Waterfall (W) now stops at objects labelled on other images, as Cycle
+does, with View > Cycling > Stop at Objects Labelled on Other Images
+switched on.
+
+- Each image stops at the objects other images have labelled on its
+  ground and it has not, one stop per object, zoomed in on it. The stop
+  is where the file's georeferencing puts the object's ground among the
+  image's own pixels, so it is right on a turned or bottom-up file as
+  well as a north-up one, and the other images' labels of the object
+  are drawn there.
+- The stops go from the top of the image down, as it is shown. On a
+  file stored bottom-up that can be the other way round to Cycle on the
+  map.
+- As in Cycle: objects already labelled on the image, or lying where it
+  has no data, are skipped; after the last stop one more Space shows the
+  whole image, then the next image; the Class box takes the object's
+  class at a stop and goes back to yours away from one; and a label you
+  place at a stop is linked to the object.
+- A zoom you choose at a stop is kept as the ground across the view, so
+  the same zoom holds in Cycle and in Waterfall, either way round.
+- Pressing W in Cycle at a stop opens Waterfall on that image at the
+  same object.
+- An image without georeferencing has no ground to stop at, and shows
+  whole as before.
+
 ## 2.11.5 (2026-12-05) - Fixes to the cycle stops and Waterfall
 
 Fixes found by a review of the stops at objects labelled on other
