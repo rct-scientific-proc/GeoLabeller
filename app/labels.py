@@ -17,6 +17,7 @@ from .debug_log import debug
 from .display_settings import settings_from_project_data
 from .identity import valid_attribution
 from .model_review.ledger import verdicts_from_project_data
+from .waypoint_io import plan_import
 
 # WGS84 CRS (EPSG:4326)
 WGS84 = CRS.from_epsg(4326)
@@ -2022,10 +2023,16 @@ def combine_projects(project1: "LabelProject",
         combined.model_review.append(verdict)
 
     # Both projects number waypoints from 1, so their ids collide; add
-    # them through add_waypoint to renumber, keeping the names.
-    for source in (project1, project2):
-        for waypoint in source.waypoints:
-            combined.add_waypoint(waypoint.lat, waypoint.lon, waypoint.name)
+    # them through add_waypoint to renumber, keeping the names. The
+    # second project's waypoints that the first holds already - every
+    # one, when the two are copies of one project that two people worked
+    # on - are left out by Import Waypoints' rule: the same place and the
+    # same name, case and padding aside (2.11.7; they were doubled).
+    for waypoint in project1.waypoints:
+        combined.add_waypoint(waypoint.lat, waypoint.lon, waypoint.name)
+    new, _already = plan_import(combined, list(project2.waypoints))
+    for waypoint in new:
+        combined.add_waypoint(waypoint.lat, waypoint.lon, waypoint.name)
 
     combined._next_id = max_id + 1
     combined._rebuild_index()

@@ -21,6 +21,7 @@ redraw every marker).
 Qt-free, so it is tested on its own. MainWindow wraps each edit in
 ``history.edit(...)`` and refreshes what shows the labels afterwards.
 """
+import bisect
 import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -157,6 +158,27 @@ _IMAGE_CACHES = ("_to_wgs84_transformer", "_from_wgs84_transformer",
                  "_taken_out")
 
 
+def _places_on(states: dict, path) -> list:
+    """The places, lowest first, of the labels these states put on
+    ``path``."""
+    return sorted(state[1] for state in states.values()
+                  if state is not None and state[0] == path)
+
+
+def _place_through(place: int, gone: list, arrived: list) -> int:
+    """Where a label an edit did not touch stands once the edit is made,
+    from where it stood before: the edit took out of the label's image
+    the labels at ``gone`` (places in the list before) and put in the
+    labels at ``arrived`` (places in the list after), both lowest first.
+    The labels it did not touch keep their order."""
+    rank = place - bisect.bisect_left(gone, place)  # among the untouched
+    for taken in arrived:
+        if taken > rank:
+            break
+        rank += 1
+    return rank
+
+
 def _image_state(project, path):
     image = project.images.get(path)
     if image is None:
@@ -232,9 +254,10 @@ def _apply(project, labels: dict, images: dict, lists: dict,
     # Back in list order, so a whole image's labels return to their
     # places: each image's list is rebuilt once, the returning labels
     # merged in at their places, lowest first - an insert per label
-    # walked the list each time (P5, 2.10.1). Two recorded at one place
-    # (a step that took out neighbours one after the other) return in
-    # the order they were recorded, which is the order they had.
+    # walked the list each time (P5, 2.10.1). Every place on one side is a
+    # place in the list as it stood at one moment - EditHistory._merge
+    # keeps it so for steps joined together (2.11.7) - so two at one place
+    # do not arise; were they to, they return in the order recorded.
     returning: dict = {}            # image path -> [(place, stored copy)]
     for state in labels.values():
         if state is not None:
@@ -399,12 +422,58 @@ class EditHistory:
 
     @staticmethod
     def _merge(into: Step, later: Step):
-        """``later`` happened straight after ``into``: one step for both."""
+        """``later`` happened straight after ``into``: one step for both.
+
+        A label's place is a place in its image's list as that list stood
+        when it was recorded, and the merged step's two sides each stand
+        for one moment: before ``into``, and after ``later``. A label
+        ``later`` touched first was recorded in the list as ``into`` left
+        it, so its place is taken back through ``into``; and a label only
+        ``into`` touched was recorded after it as ``into`` left the list,
+        so its place is taken on through ``later``. Left as recorded,
+        undoing two removals of labels apart on one image put them back
+        out of order (A B C D, A then C removed: A C B D), and redoing a
+        removal after an edit put the edited label a place too far
+        (2.11.7). Only an image whose list ``into`` or ``later`` took
+        labels out of or put labels into needs it: edits in place leave
+        every other label where it was.
+        """
+        cache: dict = {}
+
+        def places(step, path) -> tuple:
+            key = (id(step), path)
+            if key not in cache:
+                cache[key] = (_places_on(step.labels_before, path),
+                              _places_on(step.labels_after, path))
+            return cache[key]
+
+        earlier_places = {}         # later's first touches, back through into
+        for label_id, state in later.labels_before.items():
+            if state is None or label_id in into.labels_before:
+                continue
+            gone, arrived = places(into, state[0])
+            if gone != arrived:
+                # Back through into: what it put in goes, what it took
+                # out comes back.
+                earlier_places[label_id] = (
+                    state[0], _place_through(state[1], arrived, gone),
+                    state[2])
+        later_places = {}           # into's results, on through later
+        for label_id, state in into.labels_after.items():
+            if state is None or label_id in later.labels_after:
+                continue
+            gone, arrived = places(later, state[0])
+            if gone != arrived:
+                later_places[label_id] = (
+                    state[0], _place_through(state[1], gone, arrived),
+                    state[2])
         for mine, theirs in ((into.labels_before, later.labels_before),
                              (into.images_before, later.images_before),
                              (into.lists_before, later.lists_before)):
             for key, state in theirs.items():
                 mine.setdefault(key, state)
+        into.labels_before.update(earlier_places)
+        into.labels_after.update(later_places)
         into.labels_after.update(later.labels_after)
         into.images_after.update(later.images_after)
         into.lists_after.update(later.lists_after)

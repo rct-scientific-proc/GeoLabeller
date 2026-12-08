@@ -94,10 +94,23 @@ def pixel_angle_from_heading(heading_deg: float, lon: float, lat: float,
     if heading_deg is None or affine is None or crs is None \
             or lon is None or lat is None:
         return None
-    lon2, lat2, _back = _GEOD.fwd(lon, lat, heading_deg, 10.0)
     transformer = Transformer.from_crs(WGS84, crs, always_xy=True)
     x1, y1 = transformer.transform(lon, lat)
+    lon2, lat2, _back = _GEOD.fwd(lon, lat, heading_deg, 10.0)
     x2, y2 = transformer.transform(lon2, lat2)
+    # A walk across the 180 degree meridian ends on the far side of the
+    # world wherever the CRS's x wraps there: Geod.fwd gives -179.99...,
+    # which a CRS in degrees keeps as it is and Web Mercator puts at
+    # -20,037,5xx m. The angle came out half a turn out (2.11.7). The
+    # same walk backwards cannot cross the meridian as well, so when the
+    # step forward is out of all proportion to the step back, the step
+    # back is the one to go by; anywhere else the two agree and the step
+    # forward is kept, as before.
+    lon0, lat0, _back = _GEOD.fwd(lon, lat, heading_deg + 180.0, 10.0)
+    x0, y0 = transformer.transform(lon0, lat0)
+    back = math.hypot(x1 - x0, y1 - y0)
+    if back > 0.0 and not math.hypot(x2 - x1, y2 - y1) <= 100.0 * back:
+        x1, y1, x2, y2 = x0, y0, x1, y1
     col1, row1 = ~affine * (x1, y1)
     col2, row2 = ~affine * (x2, y2)
     return principal_angle_rad(col1, row1, col2, row2)

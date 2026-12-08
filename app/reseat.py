@@ -487,7 +487,11 @@ def summary(plans: list) -> str:
     if records:
         parts.append(f"{records} record{'' if records == 1 else 's'} of "
                      "unlabelled images updated")
-    if changed:
+    # Only a re-seat that moved labels is a step to undo; the records of
+    # unlabelled images are brought up to date without one (2.9.15), so
+    # promising Ctrl+Z for them would undo the user's last edit instead
+    # (2.11.7).
+    if labelled:
         parts.append("Ctrl+Z takes it back")
     if same:
         parts.append(f"{same} match{'es' if same == 1 else ''} the record")

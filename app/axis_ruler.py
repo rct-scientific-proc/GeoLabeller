@@ -2,7 +2,24 @@
 import math
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QSizePolicy
 from PyQt5.QtGui import QPainter, QPen, QFont, QFontMetrics
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
+
+
+def _viewport_span(ruler: QWidget, canvas, horizontal: bool) -> tuple:
+    """Where the map itself starts along ``ruler``, in the ruler's own
+    pixels, and how long it is there.
+
+    The map is the canvas's viewport, which sits inside the canvas
+    widget's frame and stops short of its scroll bars. The rulers are laid
+    out against the canvas widget, and the ticks were placed from
+    mapFromScene, which counts from the viewport: every tick was a frame
+    width out, and the rulers ran on past the map over the scroll bars
+    (2.11.7)."""
+    viewport = canvas.viewport()
+    origin = ruler.mapFromGlobal(viewport.mapToGlobal(QPoint(0, 0)))
+    if horizontal:
+        return origin.x(), viewport.width()
+    return origin.y(), viewport.height()
 
 
 def _nice_interval(range_val: float) -> float:
@@ -109,13 +126,14 @@ class AxisRuler(QWidget):
         pen = QPen(Qt.black)
         painter.setPen(pen)
         fm = QFontMetrics(self.font())
+        start, length = _viewport_span(self, self.canvas, True)
 
         lon = first_tick
         while lon <= lon_east:
             # Convert lon to screen x
             x = self._lon_to_screen_x(lon)
 
-            if 0 <= x <= self.width():
+            if start <= x <= start + length:
                 # Draw tick
                 painter.drawLine(
                     int(x),
@@ -167,13 +185,14 @@ class AxisRuler(QWidget):
         pen = QPen(Qt.black)
         painter.setPen(pen)
         fm = QFontMetrics(self.font())
+        start, length = _viewport_span(self, self.canvas, False)
 
         lat = first_tick
         while lat <= lat_north:
             # Convert lat to screen y
             y = self._lat_to_screen_y(lat)
 
-            if 0 <= y <= self.height():
+            if start <= y <= start + length:
                 # Draw tick
                 painter.drawLine(
                     self.width() - 8,
@@ -194,7 +213,7 @@ class AxisRuler(QWidget):
             lat += tick_interval
 
     def _lon_to_screen_x(self, lon: float) -> float:
-        """Convert longitude to screen x coordinate."""
+        """Convert longitude to x along this ruler."""
         # Convert lon to Web Mercator
         R = 6378137.0
         x_mercator = R * math.radians(lon)
@@ -202,14 +221,14 @@ class AxisRuler(QWidget):
         # Convert Web Mercator to scene coordinates (honours the floating origin)
         scene_pt = self.canvas._web_to_scene(x_mercator, 0.0)
 
-        # Map scene to viewport
+        # Map scene to viewport, then from where the viewport starts
+        # along the ruler (2.11.7: it was taken as the ruler's own 0).
         view_pos = self.canvas.mapFromScene(scene_pt)
-
-        # Account for ruler offset (canvas is offset by ruler width)
-        return view_pos.x()
+        start, _length = _viewport_span(self, self.canvas, True)
+        return start + view_pos.x()
 
     def _lat_to_screen_y(self, lat: float) -> float:
-        """Convert latitude to screen y coordinate."""
+        """Convert latitude to y along this ruler."""
         # Convert lat to Web Mercator
         R = 6378137.0
         lat_rad = math.radians(lat)
@@ -219,10 +238,11 @@ class AxisRuler(QWidget):
         # which also handles the Y flip)
         scene_pt = self.canvas._web_to_scene(0.0, y_mercator)
 
-        # Map scene to viewport
+        # Map scene to viewport, then from where the viewport starts
+        # along the ruler.
         view_pos = self.canvas.mapFromScene(scene_pt)
-
-        return view_pos.y()
+        start, _length = _viewport_span(self, self.canvas, False)
+        return start + view_pos.y()
 
     def _nice_interval(self, range_val: float) -> float:
         """Calculate a nice tick interval for the given range."""
@@ -302,8 +322,10 @@ class MeterRuler(QWidget):
         if mpp <= 0:
             return
 
-        extent_px = (self.width() if self.orientation == Qt.Horizontal
-                     else self.height())
+        # From the map's own corner, as long as the map is: not the
+        # canvas widget's, frame and scroll bars included (2.11.7).
+        start, extent_px = _viewport_span(
+            self, self.canvas, self.orientation == Qt.Horizontal)
         if extent_px <= 0:
             return
 
@@ -318,9 +340,9 @@ class MeterRuler(QWidget):
         step = 0
         while True:
             meters = step * interval
-            pos = meters / mpp  # pixels from the origin edge
-            if pos > extent_px:
+            if meters / mpp > extent_px:     # pixels from the map's corner
                 break
+            pos = start + meters / mpp
             label = self._format_distance(meters, unit)
             label_w = fm.horizontalAdvance(label)
 

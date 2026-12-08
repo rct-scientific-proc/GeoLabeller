@@ -6213,6 +6213,19 @@ class MainWindow(QMainWindow):
                 second_ids, Path(file1).name, Path(file2).name,
                 project=combined)
             combined_classes = combined.classes
+            # The second project's waypoints the first holds already are
+            # left out (2.11.7); the report says how many.
+            shared_waypoints = (len(project1.waypoints)
+                                + len(project2.waypoints)
+                                - len(combined.waypoints))
+            waypoints_text = f"{len(combined.waypoints)}" + (
+                f" ({shared_waypoints} repeat"
+                f"{'' if shared_waypoints == 1 else 's'} left out: the same "
+                "place and name)" if shared_waypoints > 0 else "")
+            # describe() writes a clause for the end of a sentence ("; 3
+            # duplicates dropped ..."); a line of its own reads
+            # "Duplicates: 3 duplicates dropped ..." (2.11.7).
+            duplicates_line = duplicates_text.removeprefix("; ")
 
             # Save combined project
             combined.save(output_file)
@@ -6226,9 +6239,9 @@ class MainWindow(QMainWindow):
                 f"• Classes: {len(combined_classes)}\n"
                 f"• Images: {len(combined.images)}\n"
                 f"• Labels: {combined.label_count}\n"
-                f"• Waypoints: {len(combined.waypoints)}\n"
+                f"• Waypoints: {waypoints_text}\n"
                 f"• Description presets: {len(combined.descriptions)}\n"
-                + (f"• Duplicates{duplicates_text}\n" if duplicates_text
+                + (f"• Duplicates: {duplicates_line}\n" if duplicates_line
                    else "")
                 + f"\nSaved to: {Path(output_file).name}"
             )
@@ -7149,10 +7162,16 @@ class MainWindow(QMainWindow):
         exported = 0
         errors = []
         rejected = 0
+        cancelled = False
+        # The labels meant to be written, for a cancelled export's "N of
+        # M" (2.11.7).
+        to_export = sum(1 for _image, label in self.project.get_all_labels()
+                        if label.review != REVIEW_REJECTED)
 
         for idx, (image_data, label) in enumerate(
                 self.project.get_all_labels()):
             if progress.wasCanceled():
+                cancelled = True
                 break
 
             progress.setValue(idx)
@@ -7297,10 +7316,18 @@ class MainWindow(QMainWindow):
                     f"Error processing label {
                         label.id} from {image_path}: {e}")
 
-        progress.setValue(self.project.label_count)
+        if cancelled:
+            progress.close()
+        else:
+            progress.setValue(self.project.label_count)
 
-        # Show results
-        msg = f"Exported {exported} sub-images to {output_dir}"
+        # Show results. A cancelled export says so, and how far it got: it
+        # was reported as complete (2.11.7).
+        if cancelled:
+            msg = (f"Export cancelled: {exported} of {to_export} sub-images "
+                   f"written to {output_dir} before it stopped")
+        else:
+            msg = f"Exported {exported} sub-images to {output_dir}"
         if rejected:
             msg += (f"\n\n{rejected} label(s) rejected in review were "
                     "left out.")
@@ -7309,10 +7336,14 @@ class MainWindow(QMainWindow):
                 "\n".join(errors[:5])
             if len(errors) > 5:
                 msg += f"\n... and {len(errors) - 5} more errors"
-            QMessageBox.warning(self, "Export Complete", msg)
+            QMessageBox.warning(
+                self, "Export Cancelled" if cancelled else "Export Complete",
+                msg)
         else:
             self.statusBar.showMessage(msg, 5000)
-            QMessageBox.information(self, "Export Complete", msg)
+            QMessageBox.information(
+                self, "Export Cancelled" if cancelled else "Export Complete",
+                msg)
 
     def _add_geotiff(self):
         """Open file dialog to add a GeoTIFF image."""
