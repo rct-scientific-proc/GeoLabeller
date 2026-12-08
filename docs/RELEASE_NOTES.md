@@ -2,6 +2,40 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 2.11.7 (2026-12-08) - Seven fixes
+
+Seven things that went wrong in 2.11.6, put right.
+
+- Combine Projects no longer doubles waypoints. A waypoint both projects
+  hold (every one of them, when the two are copies of one project that
+  two people worked on) is kept once, by the rule Import Waypoints
+  uses: the same place and the same name, case and spaces aside. The
+  "Projects Combined" box says how many were left out.
+- The "Projects Combined" box's duplicates line now reads "Duplicates:
+  3 duplicates dropped, ..." and no longer "Duplicates; 3 ...".
+- Cancelling Export > Sub-images now says so: "Export cancelled: N of M
+  sub-images written to <folder> before it stopped", in a box titled
+  "Export Cancelled". It used to report the export as complete.
+- A re-seat that only brings the records of unlabelled images up to
+  date (File > Re-seat Labels to Imagery..., or the check after a
+  project opens) no longer says "Ctrl+Z takes it back". There is no
+  step to undo for that, so Ctrl+Z undid your last edit instead. A
+  re-seat that moves labels is still one undo step, and still says so.
+- A heading carried to another image (a label moved onto another image,
+  or a heading shared with linked labels in the Snippet Editor) could
+  come out pointing the opposite way on imagery that crosses the 180
+  degree meridian, in degrees or in Web Mercator. Elsewhere headings
+  are exactly as before.
+- The rulers' ticks were drawn a pixel or two off their true places on
+  the map, and the rulers ran on past the edge of the map over the
+  scroll bars. Ticks now line up with the map, and the metre rulers
+  measure from the map's own corner.
+- Undo: when several removals made at the same moment were joined into
+  one undo step, undoing it could put the labels back in the wrong
+  order within their image. No action in 2.11.6 was found to remove
+  labels that way, so this should not have been met; it is fixed before
+  one does.
+
 ## 2.11.6 (2026-12-06) - Object stops in Waterfall
 
 Waterfall (W) now stops at objects labelled on other images, as Cycle
