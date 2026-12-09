@@ -34,7 +34,7 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 
 import numpy as np
@@ -91,11 +91,16 @@ class Settings:
 
     @classmethod
     def from_dict(cls, data) -> "Settings":
+        """Settings from remembered ones: a value that cannot be one is
+        left at its default (2026-12-09: an infinite number escaped as
+        OverflowError, and a key such as "__class__" passed for a
+        setting)."""
         out = cls()
         if not isinstance(data, dict):
             return out
+        names = {f.name for f in fields(cls)}
         for key, value in data.items():
-            if not hasattr(out, key):
+            if key not in names:
                 continue
             current = getattr(out, key)
             try:
@@ -108,7 +113,7 @@ class Settings:
                     value = bool(value)
                 else:
                     value = type(current)(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             setattr(out, key, value)
         try:

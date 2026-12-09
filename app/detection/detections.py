@@ -88,6 +88,22 @@ class Written:
     chips: int = 0              # records in the file now
     kept: int = 0               # answered, on images looked at, not found again
     elsewhere: int = 0          # on images the run did not look at
+    set_aside: str = ""         # the name an unreadable file was kept under
+
+
+def aside_path(path) -> Path:
+    """Where an unreadable proposals file at ``path`` is kept: beside
+    it, "<name>.unreadable.json", then "-2", "-3"... when that is taken."""
+    path = Path(path)
+    stem = path.name[:-len(".json")] if path.name.endswith(".json") \
+        else path.name
+    number = 1
+    while True:
+        tail = "" if number == 1 else f"-{number}"
+        aside = path.with_name(f"{stem}.unreadable{tail}.json")
+        if not aside.exists():
+            return aside
+        number += 1
 
 
 def write(path, records: list, covered, images, meta: dict | None = None,
@@ -99,9 +115,21 @@ def write(path, records: list, covered, images, meta: dict | None = None,
     it stands - a verdict given while the run was under way is kept -
     and replaced whole or not at all: an OSError when the one there
     cannot be opened (it must not pass for empty) or the new one cannot
-    be written."""
+    be written.
+
+    A file there that is not a proposals file (not UTF-8, not JSON, or
+    holding no list of chips) is not written over: it is kept beside
+    as aside_path names it, and the run's file written new (2026-12-09:
+    it was taken for empty and replaced, any notes in it lost)."""
     path = Path(path)
-    earlier, notes = read_records(path)
+    set_aside = ""
+    try:
+        earlier, notes = read_records(path, strict=True)
+    except ValueError:
+        aside = aside_path(path)
+        os.replace(path, aside)
+        set_aside = aside.name
+        earlier, notes = [], {}
     kept, answers, elsewhere = keep_earlier(
         records, earlier, notes, list(covered), list(images) or list(covered),
         tolerance)
@@ -118,7 +146,7 @@ def write(path, records: list, covered, images, meta: dict | None = None,
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)    # only a failed write leaves one
-    return Written(len(data["chips"]), answers, elsewhere)
+    return Written(len(data["chips"]), answers, elsewhere, set_aside)
 
 
 @dataclass

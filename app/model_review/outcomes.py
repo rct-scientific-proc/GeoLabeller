@@ -190,19 +190,26 @@ def read_outcomes(path) -> list:
         return []
 
 
-def read_records(path) -> tuple:
+def read_records(path, strict: bool = False) -> tuple:
     """(records, notes): the file's records as they are, and the notes
     among them as read_outcomes gives them, by the record's place in
     the list - what a detector run has to keep (keep_earlier). A
     missing file, or one that is not a file of chips, is ([], {}); one
     that is there and cannot be opened is an OSError - to its writer it
-    must not pass for empty."""
+    must not pass for empty. With ``strict``, one that is there and is
+    not a file of chips (not UTF-8, not JSON, no list of chips, a note
+    that cannot be read) is a ValueError too."""
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         records = _records_of(data)
         candidates, _malformed = parse_candidates(data)
-    except (FileNotFoundError, ValueError, OverflowError):
+    except FileNotFoundError:
+        return [], {}
+    except (ValueError, OverflowError) as exc:
+        if strict:
+            raise ValueError(f"not a file of chips ({type(exc).__name__}: "
+                             f"{exc})") from exc
         return [], {}
     return records, {
         candidate.index: verdict_of(candidate, candidate.x, candidate.y,

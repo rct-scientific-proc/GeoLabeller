@@ -23,11 +23,12 @@ their Find Objects files) is HDF5, so both apps read and write it:
 A head is Linear(512, 256), ReLU, Dropout, Linear(256, outputs)
 (train.make_head); its first output is background for the detector.
 Nothing in the file is code. Formats 1 and 2 (torch.save's, in a
-.detector.pt) still read.
+.detector.pt) still read; an HDF5 file is format 3 or not read.
 """
 from __future__ import annotations
 
 import json
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +41,7 @@ from .snippet import SnippetSpec
 from .train import Detector, make_head
 
 FORMAT = 3
-READS = (1, 2, 3)
+READS = (1, 2, 3)               # 1 and 2 in a .detector.pt, 3 in HDF5
 MARK = "GeoLabeller detector"
 _LAYERS = (("layer1_weight", "0.weight"), ("layer1_bias", "0.bias"),
            ("layer2_weight", "3.weight"), ("layer2_bias", "3.bias"))
@@ -144,19 +145,40 @@ def _head(torch, state: dict, outputs: int):
 
 
 def _read_head(torch, group, outputs: int):
-    """(head, mean, std) from a format 3 group."""
+    """(head, mean, std) from a format 3 group. A mean or std of another
+    size than the head's inputs is refused here (2026-12-09: it read,
+    and failed only when the detector was first used)."""
     state = {key: torch.from_numpy(np.asarray(group[name], np.float32))
              for name, key in _LAYERS}
     if int(state["3.weight"].shape[0]) != outputs:
         raise ValueError(f"{group.name}: {state['3.weight'].shape[0]} "
                          f"outputs for {outputs} classes")
-    return (_head(torch, state, outputs),
-            np.asarray(group["mean"], np.float32),
-            np.asarray(group["std"], np.float32))
+    head = _head(torch, state, outputs)
+    inputs = int(state["0.weight"].shape[1])
+    return (head, _sized(group.name, "mean", group["mean"], inputs),
+            _sized(group.name, "std", group["std"], inputs))
+
+
+def _sized(where: str, name: str, value, inputs: int) -> np.ndarray:
+    """``value`` as float32, refused unless it is one per input."""
+    value = np.asarray(value, np.float32)
+    if value.shape != (inputs,):
+        raise ValueError(f"{where}: a {name} of shape {tuple(value.shape)} "
+                         f"for {inputs} inputs")
+    return value
 
 
 def _text(value) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _format(attrs) -> "int | None":
+    """The file's format attribute as a whole number, None when it is
+    none (2026-12-09: a NaN or a word escaped as int()'s ValueError)."""
+    try:
+        return int(attrs.get("format", 0))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _load_h5(torch, path) -> Model:
@@ -165,7 +187,9 @@ def _load_h5(torch, path) -> Model:
         attrs = f.attrs
         if _text(attrs.get("mark", "")) != MARK:
             raise ValueError("not a detector file")
-        if int(attrs.get("format", 0)) not in READS:
+        # Formats 1 and 2 were never HDF5 (2026-12-09: one saying it was
+        # read as format 3).
+        if _format(attrs) != FORMAT:
             raise ValueError("not a detector file this version can read")
         try:
             classes = [str(name) for name in json.loads(
@@ -196,7 +220,7 @@ def _load_h5(torch, path) -> Model:
                          scores if isinstance(scores, dict) else None,
                          _text(attrs["training_set"]))
         except (KeyError, TypeError, ValueError, RuntimeError,
-                AttributeError) as exc:
+                AttributeError, IndexError) as exc:
             raise ValueError(f"a damaged detector file "
                              f"({type(exc).__name__}: {exc})") from exc
 
@@ -215,33 +239,41 @@ def load(torch, path) -> Model:
 
 
 def _load_pt(torch, path) -> Model:
-    """Formats 1 and 2: torch.save's, read with weights_only (no code)."""
+    """Formats 1 and 2: torch.save's, read with weights_only (no code).
+    What is not one of torch.save's files, or does not unpickle, is "not
+    a detector file" (2026-12-09: an empty file escaped as a bare
+    EOFError, a text file as torch's own KeyError: 101)."""
+    if not zipfile.is_zipfile(path):
+        raise ValueError("not a detector file")
     try:
         data = torch.load(Path(path), map_location="cpu", weights_only=True)
-    except (OSError, EOFError):
+    except OSError:
         raise
     except Exception as exc:  # noqa: BLE001 - unpickling's many errors
-        raise ValueError(f"not a detector file ({type(exc).__name__}: "
-                         f"{exc})") from exc
+        raise ValueError("not a detector file") from exc
     if not isinstance(data, dict) or data.get("format") not in (1, 2):
         raise ValueError("not a detector file this version can read")
     try:
         classes = [str(name) for name in data["classes"]]
         spec = SnippetSpec(float(data["metres"]), int(data["pixels"]))
-        detector = Detector(spec, classes, data["mean"].numpy(),
-                            data["std"].numpy(),
-                            _head(torch, data["head"], len(classes) + 1),
-                            dict(data.get("report") or {}))
+        head = _head(torch, data["head"], len(classes) + 1)
+        inputs = int(data["head"]["0.weight"].shape[1])
+        detector = Detector(spec, classes,
+                            _sized("detector", "mean", data["mean"], inputs),
+                            _sized("detector", "std", data["std"], inputs),
+                            head, dict(data.get("report") or {}))
         namer = None
         if data.get("namer"):
             n = data["namer"]
             namer_classes = [str(name) for name in n["classes"]]
-            namer = Classifier(namer_classes,
-                               _head(torch, n["head"], len(namer_classes)),
-                               n["mean"].numpy(), n["std"].numpy(),
+            n_head = _head(torch, n["head"], len(namer_classes))
+            inputs = int(n["head"]["0.weight"].shape[1])
+            namer = Classifier(namer_classes, n_head,
+                               _sized("namer", "mean", n["mean"], inputs),
+                               _sized("namer", "std", n["std"], inputs),
                                int(n["views"]), int(n["net_px"]))
     except (KeyError, TypeError, ValueError, RuntimeError,
-            AttributeError) as exc:
+            AttributeError, IndexError) as exc:
         raise ValueError(f"a damaged detector file ({type(exc).__name__}: "
                          f"{exc})") from exc
     return Model(detector, namer, dict(data.get("settings") or {}),

@@ -971,6 +971,9 @@ class FindObjectsWindow(QWidget):
             if written.kept or written.elsewhere:
                 text += (f"; the file keeps {written.kept} answered before "
                          f"and {written.elsewhere} on other images")
+            if written.set_aside:
+                text += (f"; the file there could not be read, so it was "
+                         f"kept as {written.set_aside}")
             if no_ground:
                 text += f"; {no_ground} without georeferencing left out"
             self.status.setText(text + ".")
