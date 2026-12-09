@@ -259,7 +259,6 @@ def plan_update(table: ts.Table, facts: Facts, pixels: int, ratio: float,
     has_row: set = set()            # (path, label id) with a row kept
     ignored_kept: dict = {}         # path -> [ignored places with a row]
     background_held: dict = {}      # path -> background rows kept
-    hn_places: dict = {}            # path -> [(x, y)] mistakes, ignored kept
     for r in range(n):
         if not active[r]:
             continue
@@ -271,8 +270,12 @@ def plan_update(table: ts.Table, facts: Facts, pixels: int, ratio: float,
         keep = bool(source_ok[s])
         if keep and kind == ts.LABEL:
             lab = labels_of[path].get(int(table.label_ids[r]))
+            # Linked or unlinked since: cut again, so the object's views
+            # are split together (2026-12-09: the row was kept unlinked,
+            # and the object could be in two splits).
             keep = (lab is not None and (path, lab.id) not in has_row
                     and lab.class_name == table.classes[table.labels[r]]
+                    and lab.object_id == table.object_ids[r]
                     and abs(lab.x - x) <= SAME_PLACE_PX
                     and abs(lab.y - y) <= SAME_PLACE_PX)
             if keep:
@@ -290,8 +293,6 @@ def plan_update(table: ts.Table, facts: Facts, pixels: int, ratio: float,
                 background_held[path] = background_held.get(path, 0) + 1
         if not keep:
             remove.append(r)
-        elif kind in (ts.MISTAKE, ts.IGNORED):
-            hn_places.setdefault(path, []).append((x, y))
     kept = int(active.sum()) - len(remove)
 
     # The labels and ignored places without a row.
@@ -381,7 +382,6 @@ class Applied:
     removed: int = 0
     unread: int = 0             # rows on no data, or an image not read
     unreadable: list = field(default_factory=list)  # (image name, why)
-    stopped: bool = False
 
 
 def apply_update(torch, trunk, training_set: ts.TrainingSet, plan: Plan,
@@ -407,8 +407,7 @@ def apply_update(torch, trunk, training_set: ts.TrainingSet, plan: Plan,
             read = read_rows(torch, trunk, f, rows, training_set.pixels,
                              should_stop)
         except Stopped:
-            out.stopped = True
-            raise
+            raise                   # what is read is in the file already
         except Exception as exc:  # noqa: BLE001 - an unreadable image
             out.unreadable.append((f.name, f"{type(exc).__name__}: {exc}"))
             out.unread += len(rows)
