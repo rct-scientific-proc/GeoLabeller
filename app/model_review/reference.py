@@ -157,13 +157,6 @@ class ReferencePanel(QWidget):
         """The class picked, or None when there is none to pick."""
         return self.class_combo.currentData()
 
-    def set_chosen(self, class_name) -> bool:
-        index = self.class_combo.findData(class_name)
-        if index < 0:
-            return False
-        self.class_combo.setCurrentIndex(index)
-        return True
-
     # -- what is shown --------------------------------------------------------
 
     def set_examples(self, examples: list, description: str = "") -> bool:
@@ -171,7 +164,10 @@ class ReferencePanel(QWidget):
         rebuilt (the set changed), so pixels should be asked for."""
         keys = [self._key(e) for e in examples]
         if keys == [self._key(e) for e in self._examples]:
-            self.count_label.setText(description or self.count_label.text())
+            # The line as for a new set: given no words, the old ones
+            # stayed (3.0.0).
+            self.count_label.setText(description or (NONE_YET if not examples
+                                                     else ""))
             return False
         self._examples = list(examples)
         while self._grid.count():
@@ -183,7 +179,7 @@ class ReferencePanel(QWidget):
         for i, example in enumerate(self._examples):
             tile = ReferenceTile()
             tile.set_side(side)
-            tile.setToolTip(f"{example.image_name if hasattr(example, 'image_name') else example.image_path}"
+            tile.setToolTip(f"{example.image_path}"
                             f"  ({example.pixel_x:.0f}, {example.pixel_y:.0f})"
                             f"\n{self._origin_text(example.origin)}")
             self._grid.addWidget(tile, i // self.columns, i % self.columns)

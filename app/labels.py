@@ -1232,10 +1232,12 @@ class LabelProject:
 
     # Model Review's memory as projects of formats 5.0 to 5.2 kept it
     # (app/model_review/ledger.py): one Verdict per chip of the model
-    # team's mistakes that a person looked at. Read for the window to
-    # move into the review file as that file is opened (2.9.4); never
-    # written again - the labels say what is labelled, the file what was
-    # ignored - so it goes at the next save.
+    # team's mistakes that a person looked at. The window moves each
+    # entry into the review file its chip is in as that file is opened
+    # (2.9.4), and the entry goes from here once the file holds it. Until
+    # then it is written back at every save (3.0.0, Ryan: "Keep them
+    # until moved"): from 2.9.4 to 2.11.7 a project saved before its
+    # review file was opened lost them, unsaid.
     model_review: list = field(default_factory=list)
 
     # Auto-increment ID counter for labels
@@ -1705,8 +1707,13 @@ class LabelProject:
                 group: settings.to_dict()
                 for group, settings in sorted(self.display_settings.items())}}
                if self.display_settings else {}),
-            # Model Review verdicts, 5.0 to 5.2, are no longer written
-            # (2.9.4): the review file carries its own notes.
+            # Model Review verdicts of 5.0 to 5.2 not yet moved into their
+            # review file: written back until they are (3.0.0; 2.9.4 to
+            # 2.11.7 dropped them at the first save). Where 5.2 wrote
+            # them, so the format stays 5.3: a reader of 5.0 and later
+            # knows the key, and 2.9.4 and later read it to move it.
+            **({"model_review": [v.to_dict() for v in self.model_review]}
+               if self.model_review else {}),
         }
 
     def save(self, file_path: str | Path):
@@ -1821,8 +1828,9 @@ class LabelProject:
         # Display settings arrived in 4.6, likewise.
         project.display_settings = read("display_settings",
                                         settings_from_project_data)
-        # Model Review verdicts, 5.0 to 5.2: read to be moved into the
-        # review file they belong to (2.9.4), never written again.
+        # Model Review verdicts of 5.0 to 5.2 not yet moved into the
+        # review file they belong to (2.9.4): kept, and written back,
+        # until they are (3.0.0).
         project.model_review = read("model_review",
                                     verdicts_from_project_data)
         next_id = get("_next_id")

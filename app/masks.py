@@ -122,11 +122,14 @@ def prepare_entry(entry: dict) -> dict:
     prepared = dict(entry)
     runs = _validated_runs(entry)
     prepared["_runs"] = runs
-    row0 = col0 = None
-    row1 = col1 = 0
+    row0 = col0 = col1 = None
+    row1 = 0
     for row, c0, c1 in _entry_row_spans(prepared):
         if row0 is None:
-            row0, col0 = row, c0       # spans arrive in raster order
+            # Spans arrive in raster order. The box starts at the first
+            # span, columns too: begun at 0, it reached column 0 for a
+            # mask lying wholly left of the image (3.0.0).
+            row0, col0, col1 = row, c0, c1
         row1 = row + 1
         col0 = min(col0, c0)
         col1 = max(col1, c1)
@@ -268,8 +271,15 @@ def entry_runs(entry: dict) -> list:
 
 
 def entry_array(entry: dict) -> np.ndarray:
-    """The (height, width) bool array of a serialized mask."""
-    return decode_rle(entry_runs(entry), entry["width"], entry["height"])
+    """The (height, width) bool array of a serialized mask.
+
+    The width and height are read as every reader here reads an entry's
+    window, with int(): a whole number written as text, a fraction cut
+    towards zero, true and false as 1 and 0. (Read as they were, text gave
+    a meaningless error and true or false was refused, 3.0.0.)
+    """
+    return decode_rle(entry_runs(entry), int(entry["width"]),
+                      int(entry["height"]))
 
 
 def entry_in_window(entry: dict, x0: int, y0: int,
@@ -369,8 +379,15 @@ def pixel_difference(pixels: np.ndarray, x: int, y: int) -> np.ndarray:
     channel differs, in levels - the wand's ground at every tolerance.
     Found once per press: a drag changes the tolerance, not the pixel.
     Bytes do not wrap (the larger less the smaller, channel by channel).
+
+    IndexError when (x, y) is not a pixel of ``pixels`` - a negative x or y
+    included, which numpy would have counted from the far side (3.0.0).
     """
     pixels = np.asarray(pixels)
+    height, width = pixels.shape[:2]
+    if not (0 <= x < width and 0 <= y < height):
+        raise IndexError(f"pixel ({x}, {y}) is not on a {width} x {height} "
+                         "snippet")
     value = pixels[y, x]
     difference = np.maximum(pixels, value) - np.minimum(pixels, value)
     if difference.ndim == 3:
@@ -565,8 +582,14 @@ def fill_enclosed(mask: np.ndarray,
     The flood is 4-connected, which makes the OUTLINE effectively
     8-connected: a hand-drawn one-pixel stroke whose pixels only touch
     diagonally still counts as closed.
+
+    A window of no rows or no columns encloses nothing: the mask comes
+    back unchanged, as from the other tidy tools (it raised IndexError
+    until 3.0.0).
     """
     mask = np.asarray(mask, dtype=bool)
+    if mask.size == 0:
+        return mask, 0
     solid = mask
     if barrier is not None:
         solid = mask | np.asarray(barrier, dtype=bool)
@@ -607,9 +630,20 @@ def polygon_mask(points, width: int, height: int) -> np.ndarray:
     Each edge is walked once: for every row whose centre line it crosses,
     the column where "inside" flips is found, and a running count along
     the row turns the flips into the filled spans.
+
+    A window of no size - or of a negative one - holds nothing, and a
+    corner that is not a finite number (NaN or an infinity) makes a shape
+    that encloses nothing: the result is empty either way. So does a
+    corner so far out that working out where an edge crosses a row
+    overflows. (Until 3.0.0 a negative size raised, and such corners
+    mostly raised but at times filled.)
     """
+    if width <= 0 or height <= 0:
+        return np.zeros((max(0, height), max(0, width)), dtype=bool)
     inside = np.zeros((height, width), dtype=bool)
-    if len(points) < 3 or width <= 0 or height <= 0:
+    if len(points) < 3:
+        return inside
+    if not np.isfinite(np.asarray(points, dtype=np.float64)).all():
         return inside
     flips = np.zeros((height, width + 1), dtype=np.int32)
     closed = list(points) + [points[0]]
@@ -625,7 +659,10 @@ def polygon_mask(points, width: int, height: int) -> np.ndarray:
         if last < first:
             continue
         rows = np.arange(first, last + 1)
-        crossing = x1 + (rows + 0.5 - y1) * (x2 - x1) / (y2 - y1)
+        with np.errstate(over="ignore", invalid="ignore"):
+            crossing = x1 + (rows + 0.5 - y1) * (x2 - x1) / (y2 - y1)
+        if not np.isfinite(crossing).all():
+            return inside               # overflowed: as a corner at infinity
         # The first column whose centre is at or right of the crossing.
         columns = np.clip(np.ceil(crossing - 0.5), 0, width).astype(np.intp)
         np.add.at(flips, (rows, columns), 1)
@@ -648,7 +685,10 @@ def merged_entry(name: str, x0: int, y0: int, layer: np.ndarray,
     edited rectangle, the window's own spans dropped in, and the whole lot
     re-serialized - no array larger than the edited window is ever built.
     Without it (legacy callers, old tests) the result covers the union of
-    the two windows, as format 3.9 did.
+    the two windows, as format 3.9 did. The previous window's numbers are
+    then read with int(), as every reader here reads them (until 3.0.0
+    they were taken as they were: text raised, and fractions raised or
+    not as their order happened to fall).
     """
     if image_size is not None:
         iw, ih = image_size
@@ -671,111 +711,175 @@ def merged_entry(name: str, x0: int, y0: int, layer: np.ndarray,
     if previous is None:
         return mask_entry(name, x0, y0, layer)
     h, w = layer.shape
-    ux0 = min(x0, previous["x0"])
-    uy0 = min(y0, previous["y0"])
-    ux1 = max(x0 + w, previous["x0"] + previous["width"])
-    uy1 = max(y0 + h, previous["y0"] + previous["height"])
+    px0, py0 = int(previous["x0"]), int(previous["y0"])
+    pw, ph = int(previous["width"]), int(previous["height"])
+    ux0 = min(x0, px0)
+    uy0 = min(y0, py0)
+    ux1 = max(x0 + w, px0 + pw)
+    uy1 = max(y0 + h, py0 + ph)
     union = entry_in_window(previous, ux0, uy0, ux1 - ux0, uy1 - uy0)
     union[y0 - uy0:y0 - uy0 + h, x0 - ux0:x0 - ux0 + w] = layer
     return mask_entry(name, ux0, uy0, union)
 
 
-def window_totals(pixels: np.ndarray, nodata=None) -> tuple:
-    """Per-band sums of a raw (bands, height, width) window, for
+# How many columns of a row one group of the window's totals holds.
+STATISTICS_STRIP = 64
+
+
+def _valid_values(data: np.ndarray, nodata) -> np.ndarray:
+    """Which of ``data`` (float64) count: finite, and not the declared
+    ``nodata``."""
+    from .snippets import nodata_mask
+
+    valid = np.isfinite(data)
+    invalid = nodata_mask(data, nodata)
+    if invalid is not None:
+        valid &= ~invalid
+    return valid
+
+
+def _moments(values: np.ndarray) -> tuple:
+    """(count, sum, spread) of a 1-D float64 array, the spread being the
+    sum of squared deviations from the values' own mean: two passes, so a
+    near-constant run of values has a spread of about nothing however far
+    it lies from zero."""
+    count = int(values.size)
+    if count == 0:
+        return 0, 0.0, 0.0
+    total = values.sum()
+    deviations = values - total / count
+    return count, total, (deviations * deviations).sum()
+
+
+def window_totals(pixels: np.ndarray, nodata=None) -> list:
+    """Sums of a raw (bands, height, width) window, for
     ``mask_statistics`` - taken once per snippet, so a stroke's readout
     costs the stroke's own pixels rather than the whole window.
 
-    ``(shift, count, total, squares)``, each a band-long array: the valid
-    pixels' mean - the shift every sum is taken about, so the spread of a
-    near-constant band is not the difference of two large numbers - how
-    many pixels are valid, and their sum and sum of squares about the
-    shift. Nodata (NaN, and the declared ``nodata``) counts for nothing.
-    """
-    from .snippets import nodata_mask
+    Each row is cut into strips of ``STATISTICS_STRIP`` columns (the last
+    one short), and for every band a strip has its count of valid pixels,
+    their sum, and their spread - the sum of squared deviations from the
+    strip's OWN mean. One ``(count, total, spread)`` a band, each a
+    (height, strips) array. Nodata - NaN, the infinities and the declared
+    ``nodata`` - counts for nothing.
 
+    Until 3.0.0 this was the window's sums about the window's mean, and the
+    background was the window less the object: where the background was
+    nearly constant and far from that mean, the two cancelled to rounding
+    noise (a spread of 7.8e-05 where there was none). Strips about their
+    own means are put together with no subtraction at all.
+    """
     pixels = np.asarray(pixels)
-    bands = pixels.shape[0]
-    shift, total, squares = (np.zeros(bands) for _ in range(3))
-    count = np.zeros(bands, dtype=np.int64)
-    for band in range(bands):           # a band at a time: a third of
-        data = pixels[band].astype(np.float64).ravel()   # the memory
-        valid = np.isfinite(data)
-        invalid = nodata_mask(data, nodata)
-        if invalid is not None:
-            valid &= ~invalid
-        data = data[valid]
-        count[band] = data.size
-        if data.size:
-            shift[band] = data.mean()
-            data -= shift[band]
-            total[band] = data.sum()
-            squares[band] = np.dot(data, data)
-    return shift, count, total, squares
+    bands, height, width = pixels.shape
+    strips = -(-width // STATISTICS_STRIP)
+    padded = strips * STATISTICS_STRIP
+    out = []
+    for band in range(bands):           # a band at a time: less memory
+        values = pixels[band].astype(np.float64, order="C")     # a copy
+        kept = _valid_values(values, nodata)
+        if padded != width:             # the last strip made up with nothing
+            values = np.pad(values, ((0, 0), (0, padded - width)))
+            kept = np.pad(kept, ((0, 0), (0, padded - width)))
+        gone = ~kept
+        np.copyto(values, 0.0, where=gone)
+        # Every strip's values in a row of their own, summed pairwise in
+        # order - as a one-dimensional run of them would be. Nodata is
+        # there as 0.0, and adds nothing.
+        values = values.reshape(height, strips, STATISTICS_STRIP)
+        count = kept.reshape(values.shape).sum(axis=2, dtype=np.int64)
+        total = values.sum(axis=2)
+        mean = np.divide(total, count, out=np.zeros_like(total),
+                         where=count > 0)
+        values -= mean[..., None]
+        np.copyto(values, 0.0, where=gone.reshape(values.shape))
+        np.multiply(values, values, out=values)
+        out.append((count, total, values.sum(axis=2)))
+    return out
 
 
 def mask_statistics(pixels: np.ndarray, mask: np.ndarray, nodata=None,
-                    totals: "tuple | None" = None) -> "dict | None":
+                    totals: "list | None" = None) -> "dict | None":
     """Per-band mean/std of the masked object versus the background.
 
     ``pixels`` is a (bands, height, width) array of RAW source values (not
     the display stretch - distributions of stretched bytes would be
     meaningless), ``mask`` the (height, width) binary layer. None when the
-    mask selects nothing or everything (no comparison to make), or when
-    either side is entirely nodata.
+    mask selects nothing or everything (no comparison to make), when
+    either side of a band is entirely nodata, or when there are no bands.
 
     Nodata is excluded from both distributions: a single NaN makes a mean
     NaN, so one row of swath exterior used to turn the whole readout into
     "nan", and a sentinel like -9999 drags the average somewhere
-    meaningless. NaN is always excluded; ``nodata`` additionally excludes a
-    declared sentinel value.
+    meaningless. NaN and the infinities are always excluded; ``nodata``
+    additionally excludes a declared sentinel value.
 
     ``totals`` is ``window_totals(pixels, nodata)`` taken already. The
-    object is read from the mask's bounding box alone and the background
-    is what the totals have left: the readout after a stroke costs the
-    stroke, where it used to cost the window (a third of a second at
-    2048 px).
-    """
-    from .snippets import nodata_mask
+    strips the mask's bounding box touches are read pixel by pixel - the
+    object, and the background beside it - and every other strip is the
+    background, its count, sum and spread from the totals. The readout
+    after a stroke costs the stroke, where it used to cost the window (a
+    third of a second at 2048 px).
 
+    Every spread is about a mean of its own, and the background's strips
+    are put together as within-strip spread plus between-strip spread,
+    which adds and never subtracts: a background of one value reads 0,
+    however far the object lies from it. Every sum is numpy's pairwise sum
+    of one band's values in reading order, so the bits do not depend on
+    how many bands there are. (Until 3.0.0 the background was the window
+    less the object, which cancelled, and the object's sums ran across
+    the bands when there were several.)
+    """
     pixels = np.asarray(pixels)
     mask = np.asarray(mask, dtype=bool)
+    if mask.shape != pixels.shape[1:]:
+        raise ValueError(f"a {mask.shape} mask on a {pixels.shape} window")
     n_object = int(mask.sum())
-    if n_object == 0 or n_object == mask.size:
+    if n_object == 0 or n_object == mask.size or pixels.shape[0] == 0:
         return None
     if totals is None:
         totals = window_totals(pixels, nodata)
-    shift, count_all, total_all, squares_all = totals
+    if len(totals) != pixels.shape[0]:
+        raise ValueError(f"totals of {len(totals)} bands for a window of "
+                         f"{pixels.shape[0]}")
+    width = pixels.shape[2]
     rows = np.flatnonzero(mask.any(axis=1))
     cols = np.flatnonzero(mask.any(axis=0))
-    r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-    inside = pixels[:, r0:r1, c0:c1][:, mask[r0:r1, c0:c1]].astype(
-        np.float64)
-    valid = np.isfinite(inside)
-    invalid = nodata_mask(inside, nodata)
-    if invalid is not None:
-        valid &= ~invalid
-    inside = np.where(valid, inside - shift[:, None], 0.0)
-    count = valid.sum(axis=1)
-    total = inside.sum(axis=1)
-    squares = (inside * inside).sum(axis=1)
-    count_background = count_all - count
-    # A band with nothing valid on one side has no comparison to report.
-    if count.min() == 0 or count_background.min() == 0:
-        return None
-
-    def moments(n, first, second):
-        mean = first / n
-        spread = np.sqrt(np.maximum(second / n - mean * mean, 0.0))
-        return (mean + shift).tolist(), spread.tolist()
-
-    object_mean, object_std = moments(count, total, squares)
-    background_mean, background_std = moments(
-        count_background, total_all - total, squares_all - squares)
+    r0, r1 = int(rows[0]), int(rows[-1]) + 1
+    s0 = int(cols[0]) // STATISTICS_STRIP
+    s1 = -(-(int(cols[-1]) + 1) // STATISTICS_STRIP)
+    c0, c1 = s0 * STATISTICS_STRIP, min(width, s1 * STATISTICS_STRIP)
+    box = mask[r0:r1, c0:c1]
+    elsewhere = None
+    sides = []
+    for band, (count, total, spread) in enumerate(totals):
+        data = pixels[band, r0:r1, c0:c1].astype(np.float64)
+        valid = _valid_values(data, nodata)
+        n_in, total_in, spread_in = _moments(data[box & valid])
+        n_out, total_out, spread_out = _moments(data[~box & valid])
+        if elsewhere is None:
+            elsewhere = np.ones(count.shape, dtype=bool)
+            elsewhere[r0:r1, s0:s1] = False
+        # The background: the strips away from the box, and the box's own
+        # background after them, the strips with nothing valid left out.
+        counts = np.append(count[elsewhere], n_out)
+        sums = np.append(total[elsewhere], total_out)
+        spreads = np.append(spread[elsewhere], spread_out)
+        some = counts > 0
+        counts, sums, spreads = counts[some], sums[some], spreads[some]
+        n_background = int(counts.sum())
+        # A band with nothing valid on one side has no comparison to report.
+        if n_in == 0 or n_background == 0:
+            return None
+        mean = sums.sum() / n_background
+        apart = sums / counts - mean
+        spread_background = spreads.sum() + (counts * (apart * apart)).sum()
+        sides.append((total_in / n_in, np.sqrt(spread_in / n_in),
+                      mean, np.sqrt(spread_background / n_background)))
     return {
         "pixels_object": n_object,
         "pixels_background": int(mask.size - n_object),
-        "object_mean": object_mean,
-        "object_std": object_std,
-        "background_mean": background_mean,
-        "background_std": background_std,
+        "object_mean": [float(side[0]) for side in sides],
+        "object_std": [float(side[1]) for side in sides],
+        "background_mean": [float(side[2]) for side in sides],
+        "background_std": [float(side[3]) for side in sides],
     }

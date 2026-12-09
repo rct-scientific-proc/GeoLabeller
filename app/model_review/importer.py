@@ -154,6 +154,31 @@ def _reclass(old, verdict: str, project, stamp, result: ImportResult,
     _describe(old, description)
 
 
+def name_kept_labels(result: ImportResult, project, overlaps,
+                     removed_new) -> int:
+    """After the duplicates are settled (app/duplicates.py): a chip
+    whose new label went as a duplicate of one already here - the
+    setting, or the user in its window, keeping the label already
+    here - is noted as having that label, the one kept: its note named
+    the label removed (3.0.0). ``overlaps`` are the pairs the settling
+    found (duplicates.find_overlaps of the new labels, before it ran),
+    ``removed_new`` the new labels it removed. A kept label gone too -
+    another new label kept over it - leaves the note as it was. The
+    note still says the chip's verdict: where the label kept is of
+    another class, the note does not stand and the chip is labelled
+    already by that label. How many notes changed."""
+    removed = set(removed_new)
+    kept = {overlap.new.id: overlap.old.id for overlap in overlaps
+            if overlap.new.id in removed}
+    changed = 0
+    for note in result.outcomes.values():
+        old = kept.get(note.label_id)
+        if old is not None and project.get_label_by_id(old)[1] is not None:
+            note.label_id = old
+            changed += 1
+    return changed
+
+
 def apply_verdicts(project, chips, source: str) -> ImportResult:
     """Add the labels the chips' verdicts call for, and give back a
     note per chip for the review file.

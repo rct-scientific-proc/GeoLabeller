@@ -54,6 +54,11 @@ _SCORE_KEYS = ("score", "confidence", "probability", "prob", "p")
 # not hide a later key (2.9.17); none with words means no description.
 _DESCRIPTION_KEYS = ("description", "note", "comment", "reason")
 _LIST_KEYS = ("chips", "items", "records", "mistakes", "predictions")
+# What reading a review file may raise for the file's own fault - said as
+# "Could not read ... as a file of chips" - and not for the program's
+# (JSONDecodeError and UnicodeDecodeError are ValueErrors). OverflowError
+# is a note's label id that is an infinite number (3.0.0: it escaped).
+READ_ERRORS = (OSError, ValueError, OverflowError)
 
 
 @dataclass(frozen=True)
@@ -251,9 +256,12 @@ def _first(record: dict, keys):
 
 
 def _number(value) -> float | None:
+    """A finite float, or None. An integer too large for a float - a
+    run of hundreds of digits - is no number, as an infinite one is
+    (3.0.0: its OverflowError escaped the reader)."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -319,7 +327,9 @@ def parse_candidates(data) -> tuple:
 
 def read_candidates(path) -> tuple:
     """(candidates, malformed) from a JSON file. Raises ValueError for a
-    file that is not a list of chips, OSError/JSONDecodeError as usual."""
+    file that is not a list of chips, OverflowError for a note whose
+    label id is an infinite number, OSError/JSONDecodeError as usual:
+    READ_ERRORS, which the window says as a file it could not read."""
     with open(path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
     return parse_candidates(data)
@@ -438,7 +448,8 @@ def match_candidates(candidates, project, malformed: int = 0,
                 predicted=candidate.predicted, score=float(candidate.score),
                 became=note["became"], label_id=note["label_id"],
                 by=note["by"], at=note["at"], group=chip.group,
-                label_x=note.get("label_x"), label_y=note.get("label_y"))
+                label_x=note.get("label_x"), label_y=note.get("label_y"),
+                source=note.get("source", ""))
         chips.append(chip)
         report.matched += 1
     return chips, report

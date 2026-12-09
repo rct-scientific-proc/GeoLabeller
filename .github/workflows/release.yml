@@ -160,6 +160,16 @@ jobs:
             "[THIRD-PARTY-NOTICES.md](https://github.com/" +
             "$($env:GITHUB_REPOSITORY)/blob/$($env:GITHUB_REF_NAME)/" +
             "THIRD-PARTY-NOTICES.md)."
+          # Since 3.0.0 a second installer is attached to the release by
+          # hand: GeoLabeller Slim, the C++ program, which is not under the
+          # GPL. Said here, so nobody takes it to be (Ryan, 2026-12-08).
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $notes += "`n`nGeoLabeller-Slim-$version-win64.msi, where this " +
+            "release has it, installs GeoLabeller Slim: the same tool " +
+            "written in C++, a separate program that is not free software " +
+            "and whose source is not published. Its licence is shown by " +
+            "its installer and under Help > About. Both can be installed " +
+            "side by side and open the same project files."
           # The API answered 503 for twenty minutes during an incident on
           # 2026-08-17 and took two releases with it, after their installers
           # had already been built and attached. The build is the expensive

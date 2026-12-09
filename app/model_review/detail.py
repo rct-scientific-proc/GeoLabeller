@@ -43,6 +43,11 @@ DESCRIPTION_LINES = 4           # the Details box shows this many, scrolling
 COULD_NOT_READ = "No picture: this chip could not be read."
 
 
+def _escape(text: str) -> str:
+    """Words for a rich-text label: &, < and > as entities."""
+    return html.escape(text, quote=False)
+
+
 def standing_of(chip) -> str:
     """What the chip is, in a few words: its verdict, what it became
     before, that it is labelled already, or nothing yet."""
@@ -120,6 +125,7 @@ class ContextView(QWidget):
     def clear(self):
         self._pixmap = None
         self._box = self._centre = None
+        self._moved = False             # 3.0.0: kept the last chip's
         self._reading = self._failed = False
         self._drop_measure()
         self.update()
@@ -275,11 +281,16 @@ class ContextView(QWidget):
         self.update()
 
     def _geometry(self) -> "tuple | None":
-        """(left, top, scale): the picture fitted in the widget."""
-        if self._pixmap is None or self._pixmap.width() == 0:
+        """(left, top, scale): the picture fitted in the widget; None
+        with no picture, or no room for one - a widget of no width or
+        height has no picture point (3.0.0: ZeroDivisionError)."""
+        if (self._pixmap is None or self._pixmap.width() <= 0
+                or self._pixmap.height() <= 0):
             return None
         scale = min(self.width() / self._pixmap.width(),
                     self.height() / self._pixmap.height())
+        if scale <= 0:
+            return None
         shown_w = self._pixmap.width() * scale
         shown_h = self._pixmap.height() * scale
         return ((self.width() - shown_w) / 2.0,
@@ -449,6 +460,7 @@ class DetailPanel(QWidget):
         self._picture_frame = None
         self.measure_info.setText("")
         self.view.set_failed()
+        self._update_marks()            # 3.0.0: stayed, on no picture
 
     def factor(self) -> int:
         return self.context_spin.value()
@@ -466,6 +478,9 @@ class DetailPanel(QWidget):
         self.info.setText(NOTHING)
         self.measure_info.setText("")
         self.image_button.setEnabled(False)
+        self.as_new_check.blockSignals(True)
+        self.as_new_check.setChecked(False)     # 3.0.0: stayed ticked
+        self.as_new_check.blockSignals(False)
         self.as_new_check.setVisible(False)
         self.description.setText("")
         self.description_box.setVisible(False)
@@ -525,11 +540,14 @@ class DetailPanel(QWidget):
         self.as_new_check.blockSignals(False)
         self.as_new_check.setVisible(labelled)
         self._update_marks()
-        lines = [f"<b>{chip.image_name}</b>  ({chip.pixel_x:.1f}, "
+        # Rich text: every word from a file or a person escaped, so a
+        # name with < or & in it reads as written (3.0.0: the image's
+        # name, the classes and the user's name went in as markup).
+        lines = [f"<b>{_escape(chip.image_name)}</b>  ({chip.pixel_x:.1f}, "
                  f"{chip.pixel_y:.1f})"]
         if latlon is not None:
             lines.append(f"lat {latlon[0]:.6f}, lon {latlon[1]:.6f}")
-        lines.append(called(chip))
+        lines.append(_escape(called(chip)))
         standing = standing_of(chip)
         if chip.reviewed_before():
             earlier = chip.earlier
@@ -539,9 +557,9 @@ class DetailPanel(QWidget):
                 standing += f" on {earlier.at[:10]}"
             if earlier.source:
                 standing += f" ({earlier.source})"
-        lines.append(standing)
+        lines.append(_escape(standing))
         if suggestion is not None:
-            lines.append("suggested: " + suggestion.describe())
+            lines.append("suggested: " + _escape(suggestion.describe()))
         if chip.moved():
             lines.append(f"centre moved {chip.offset():.0f} px from the "
                          f"file's ({chip.source_x:.1f}, {chip.source_y:.1f})")
@@ -550,8 +568,8 @@ class DetailPanel(QWidget):
         if self._near:
             shown = self._near[:4]
             lines.append("<b>Labels already there:</b> " + "; ".join(
-                f"{n.class_name} at ({n.pixel_x:.0f}, {n.pixel_y:.0f}), "
-                f"{n.distance:.0f} px off" for n in shown)
+                f"{_escape(n.class_name)} at ({n.pixel_x:.0f}, "
+                f"{n.pixel_y:.0f}), {n.distance:.0f} px off" for n in shown)
                 + (f"; and {len(self._near) - len(shown)} more"
                    if len(self._near) > len(shown) else ""))
             if chip.reviewed_before():
@@ -568,8 +586,7 @@ class DetailPanel(QWidget):
         # Escaped, so it reads as written; its line breaks kept (2.9.17).
         self.description.setText(
             "<b>Description:</b> " + "<br>".join(
-                html.escape(line, quote=False)
-                for line in description.splitlines())
+                _escape(line) for line in description.splitlines())
             if description else "")
         self.description_box.setVisible(bool(description))
 

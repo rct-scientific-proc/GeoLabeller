@@ -25,12 +25,15 @@ Contents:
 - ``H5ExportWorker`` - runs the export off the UI thread.
 - ``H5ExportDialog`` - the setup dialog.
 """
+import json
+import math
 import os
 from dataclasses import dataclass, field
 
 import numpy as np
 from rasterio.windows import Window
 import h5py
+from h5py import h5, h5a, h5d, h5o, h5p, h5s
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 # The framing and stretch live with the snippet service now, so the
@@ -47,6 +50,7 @@ from PyQt5.QtWidgets import (
 
 from .debug_log import debug
 from .labels import valid_confidence
+from . import settings_scope
 
 HARD_NEGATIVE = "hard_negative"
 
@@ -199,6 +203,49 @@ FIXED_SIZE_REFUSAL = (
     "(optimize_h5.py does this) and its datasets are fixed-size, so it "
     "must be re-created - export to a new file, or have that tool write "
     "resizable datasets.")
+# A folder named as the output (3.0.0): read_settings used to give None
+# for one, so the dialog promised an append that the writer then failed
+# with the HDF5 library's own words.
+FOLDER_REFUSAL = ("Cannot export into a folder - name the .h5 file to "
+                  "write (or one to append to) instead.")
+# What the dialog says under an output file of no bytes. It is written as a
+# new dataset - there is nothing in it to append to or lose - and it used
+# to be promised an append like any other existing file (3.0.0).
+EMPTY_FILE_NOTE = "Empty file - it will be written as a new dataset."
+APPEND_NOTE = "Existing file - snippets will be appended."
+# How many problems of one kind the finished message lists before it
+# says how many more there were.
+LISTED_PROBLEMS = 5
+# The settings key the last export's options are kept under, as JSON text,
+# so the next dialog opens with them after a restart too (3.0.0; they
+# lived in memory only). The C++ app reads the same key.
+LAST_OPTIONS_KEY = "h5_export/last_options"
+
+
+def _unrelated_refusal(f) -> str:
+    """Why an export cannot go into ``f``, an HDF5 file with no ``images``
+    holding something else - or "" when it holds nothing (or images).
+
+    The export used to write its datasets beside whatever was there. That
+    run succeeded, but every later append was refused for good: another
+    tool's one-per-row column is kept in step with the images, and a
+    dataset of five values beside 42 samples reads as one left short
+    ("images has 42 but foo has 5"). Nothing can tell an unrelated
+    dataset from a curation column gone short, so the file is refused up
+    front, left exactly as it was, and the export goes to a new file.
+    """
+    if "images" in f:
+        return ""
+    names = sorted(f.keys())
+    if not names:
+        return ""
+    shown = ", ".join(names[:3])
+    if len(names) > 3:
+        shown += f" and {len(names) - 3} more"
+    return ("Cannot export into this file: it holds other data "
+            f"({shown}) and no snippet dataset, and a dataset written "
+            "beside it could never be appended to - export to a new file "
+            "instead.")
 
 
 def _fixed_size_refusal(f) -> str:
@@ -219,6 +266,52 @@ def _fixed_size_refusal(f) -> str:
     return ""
 
 
+def _make_growable(f, name):
+    """Make the one-dimensional dataset ``name`` of ``f`` again with no
+    limit on its length, and nothing else changed.
+
+    HDF5 cannot lift a dataset's limit in place, so it is made anew: the
+    same type, values and creation properties - chunking (a contiguous one
+    is chunked by _META_CHUNK, as it must be to grow), filters, fill value,
+    whether it records times and attribute order - and the same
+    attributes, each in its own type, in the order the file lists them.
+    The new dataset is complete before the old one goes, and takes the
+    old link's name and character set.
+    """
+    old = f[name]
+    rows = old.shape[0]
+    data = old[()]
+    tid = old.id.get_type()
+    dcpl = old.id.get_create_plist()
+    if dcpl.get_layout() != h5d.CHUNKED:
+        dcpl.set_chunk((_META_CHUNK,))
+    info = h5o.get_info(old.id)
+    dcpl.set_obj_track_times(bool(info.ctime or info.mtime))
+    space = h5s.create_simple((rows,), (h5s.UNLIMITED,))
+    made = h5d.create(f.id, None, tid, space, dcpl=dcpl)
+    if rows:
+        made.write(h5s.ALL, h5s.ALL, np.ascontiguousarray(data))
+    order = (h5.INDEX_CRT_ORDER
+             if dcpl.get_attr_creation_order() & h5p.CRT_ORDER_TRACKED
+             else h5.INDEX_NAME)
+    names = []
+    h5a.iterate(old.id, names.append, index_type=order)
+    for attr_name in names:
+        source = h5a.open(old.id, attr_name)
+        copy = h5a.create(made, attr_name, source.get_type(),
+                          source.get_space())
+        if source.get_space().get_simple_extent_type() != h5s.NULL:
+            values = np.empty(source.shape, dtype=source.dtype)
+            source.read(values)
+            copy.write(values)
+    link = f.id.links.get_info(name.encode("utf-8"))
+    lcpl = h5p.create(h5p.LINK_CREATE)
+    lcpl.set_create_intermediate_group(True)
+    lcpl.set_char_encoding(link.cset)
+    del f[name]
+    h5o.link(made, f.id, name.encode("utf-8"), lcpl=lcpl)
+
+
 def read_settings(path) -> dict | None:
     """Return the settings an existing dataset was written with, else ``None``.
 
@@ -228,12 +321,23 @@ def read_settings(path) -> dict | None:
     unreadable or non-dataset file gives ``None``. A dataset the writer
     could not grow carries the reason under ``"refusal"`` (M4), so the
     dialog can say so before an export is run.
+
+    A path no export can write to at all - a folder, or an HDF5 file
+    holding other data and no snippet dataset - gives the refusal alone,
+    ``{"refusal": ...}``, in the writer's own words (3.0.0).
     """
-    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+    if not path:
+        return None
+    if os.path.isdir(path):
+        return {"refusal": FOLDER_REFUSAL}
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
     try:
         with h5py.File(path, "r") as f:
-            if "images" not in f or f["images"].ndim != 4:
+            if "images" not in f:
+                refusal = _unrelated_refusal(f)
+                return {"refusal": refusal} if refusal else None
+            if f["images"].ndim != 4:
                 return None
             images = f["images"]
             _, height, width, channels = images.shape
@@ -262,6 +366,99 @@ def read_settings(path) -> dict | None:
             return settings
     except Exception:  # noqa: BLE001 - a bad/locked file just has no settings
         return None
+
+
+def existing_file_note(path) -> str:
+    """What the dialog says under an output path that is not a dataset it
+    reads settings from and is not refused: an existing file is appended
+    to, one of no bytes is written as new (3.0.0), and a path with no file
+    yet says nothing."""
+    if not path or not os.path.isfile(path):
+        return ""
+    return EMPTY_FILE_NOTE if os.path.getsize(path) == 0 else APPEND_NOTE
+
+
+def listed_problems(problems, limit=LISTED_PROBLEMS) -> str:
+    """``(path, why)`` pairs as the finished message lists them: one line
+    each for the first ``limit``, then how many more there were - the
+    message used to stop at five with no word of the rest (3.0.0)."""
+    lines = [f"- {os.path.basename(path)}: {why}"
+             for path, why in problems[:limit]]
+    if len(problems) > limit:
+        lines.append(f"...and {len(problems) - limit:,} more.")
+    return "\n".join(lines)
+
+
+# -- the last export's options, kept across restarts ---------------------------
+
+_LAST_INTS = ("height", "width", "channels", "split_value", "chunk",
+              "positive_offset")
+_LAST_TEXTS = ("pixel_dtype", "examples_scope", "negatives_scope",
+               "out_path")
+
+
+def _is_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def parse_last_options(text) -> dict:
+    """The options a stored text holds, each of the type the dialog
+    takes; anything else - text that is no JSON object, a key it does not
+    know, a value of the wrong type - is left out, so the dialog keeps its
+    own default for it."""
+    try:
+        data = json.loads(text) if isinstance(text, str) and text else {}
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key, value in data.items():
+        if key in _LAST_INTS:
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+        elif key == "overlap":
+            if _is_number(value):
+                out[key] = float(value)
+        elif key in _LAST_TEXTS:
+            if isinstance(value, str):
+                out[key] = value
+        elif key == "compression":
+            if value is None or isinstance(value, str):
+                out[key] = value
+        elif key == "split_negatives":
+            if isinstance(value, bool):
+                out[key] = value
+        elif key == "negative_ratio":
+            if (isinstance(value, list) and len(value) == 3
+                    and all(_is_number(v) for v in value)):
+                out[key] = tuple(float(v) for v in value)
+        elif key == "object_ids":
+            if (isinstance(value, list)
+                    and all(isinstance(v, str) for v in value)):
+                out[key] = list(value)
+    return out
+
+
+def last_options_text(options: dict) -> str:
+    """``options`` as the text kept in the settings."""
+    return json.dumps(options)
+
+
+def load_last_options() -> dict:
+    """The last export's options, as the previous session left them."""
+    try:
+        text = settings_scope.settings().value(LAST_OPTIONS_KEY, "")
+    except Exception:  # noqa: BLE001 - no memory is an empty one
+        return {}
+    return parse_last_options(text if isinstance(text, str) else "")
+
+
+def save_last_options(options: dict):
+    """Keep ``options`` for the next dialog, in this session and the next."""
+    settings_scope.settings().setValue(LAST_OPTIONS_KEY,
+                                       last_options_text(options))
 
 
 def _float_window_pixels(src, window, nodata, stats=None):
@@ -334,7 +531,10 @@ def estimate_export(images, width, height, overlap, channels,
     ``images`` are :class:`ExportImage`; each must carry ``src_width`` and
     ``src_height`` for its negatives to be counted (they come from the
     project, so no header read is needed). An image whose size is unknown
-    contributes its examples and no negative estimate.
+    (0) contributes one example per label - the least its labels write -
+    and no negative estimate. An image known to be smaller than a snippet
+    contributes nothing, as the export writes nothing from it (it used to
+    be counted one example per label; 3.0.0).
     """
     offset = max(0, int(positive_offset))
     step_x = max(1, int(round(width * (1.0 - overlap))))
@@ -346,18 +546,22 @@ def estimate_export(images, width, height, overlap, channels,
         src_w = int(getattr(request, "src_width", 0) or 0)
         src_h = int(getattr(request, "src_height", 0) or 0)
         crops = {}
+        names = []
         if src_w >= width and src_h >= height:
-            pts = [(float(l.pixel_x), float(l.pixel_y), 0,
-                    getattr(l, "class_name", "")) for l in request.labels]
-            crops = _positive_windows(pts, src_w, src_h, width, height,
-                                      offset)
-        elif request.labels:
-            # Unknown or undersized: every label still yields its crops, we
-            # just cannot say how the ring merges at the edges.
-            crops = {(i, 0): (0, l.class_name)
-                     for i, l in enumerate(request.labels)}
-        examples += len(crops)
-        for _pos, (_index, name) in crops.items():
+            # A crop is counted under the class of the label it is framed
+            # on - the label its object id comes from in the export.
+            owners: dict = {}
+            crops = _positive_windows(
+                [(float(l.pixel_x), float(l.pixel_y), 0, "")
+                 for l in request.labels],
+                src_w, src_h, width, height, offset, owners=owners)
+            names = [request.labels[owners[pos]].class_name for pos in crops]
+        elif src_w <= 0 or src_h <= 0:
+            # Unknown: every label still yields a crop at least; we cannot
+            # say how the ring merges at the edges.
+            names = [l.class_name for l in request.labels]
+        examples += len(names)
+        for name in names:
             per_class[name] = per_class.get(name, 0) + 1
 
         if request.examples_only or src_w < width or src_h < height:
@@ -422,15 +626,23 @@ class H5DatasetWriter:
 
         ``chunk`` and ``compression`` apply only when the file is *created*;
         appending reuses the existing datasets' storage properties (chunking and
-        compression are fixed at creation time). ``overlap`` is recorded as an
+        compression are fixed at creation time) - the mask table made on an
+        append too takes the images' own (3.0.0). ``overlap`` is recorded as an
         attribute - it doesn't affect storage, it is kept so a later export into
         this file can offer the same tiling (see ``read_settings``).
+
+        A file that is refused - a folder, a dataset of another size or
+        pixel type, a fixed-size or misaligned one, one holding other data,
+        one with samples of a class the project no longer has - raises
+        ``ValueError`` and is left exactly as it was found: every check is
+        made before anything is written (3.0.0).
         """
         self.height, self.width, self.channels = height, width, channels
         self.classes = list(classes)
         self.pixel_dtype = str(pixel_dtype)
         self._chunk = max(1, int(chunk))
         self._compression = compression
+        self._compression_opts = None
         self._n = 0
         self._img_buf, self._lbl_buf, self._gt_buf, self._split_buf = [], [], [], []
         # Buffered bytes, so the flush is bounded by memory as well as
@@ -460,15 +672,30 @@ class H5DatasetWriter:
         # Set when appending to a file whose class list has since changed.
         self.added_classes, self.dropped_classes = [], []
 
-        already = os.path.exists(path) and os.path.getsize(path) > 0
-        self._f = h5py.File(path, "a")
-        if already and "images" in self._f:
-            self._validate_existing()
-            self._n = self._f["images"].shape[0]
-            if "mask_pixels" in self._f:
-                self._mask_n = self._f["mask_pixels"].shape[0]
-        else:
-            self._create()
+        self._foreign: list = []
+        if os.path.isdir(path):
+            raise ValueError(FOLDER_REFUSAL)
+        there = os.path.exists(path)
+        already = there and os.path.getsize(path) > 0
+        # A file of no bytes holds nothing to append to, and is written as
+        # a new one - deliberately, whichever way the HDF5 library takes an
+        # empty file opened to append (2.0 opens it; 1.14 refused it as no
+        # HDF5 file at all). A missing file is made as before.
+        self._f = h5py.File(path, "a" if already or not there else "w")
+        try:
+            if already and "images" in self._f:
+                self._validate_existing()
+                self._n = self._f["images"].shape[0]
+                if "mask_pixels" in self._f:
+                    self._mask_n = self._f["mask_pixels"].shape[0]
+            else:
+                refusal = _unrelated_refusal(self._f) if already else ""
+                if refusal:
+                    raise ValueError(refusal)
+                self._create()
+        except BaseException:
+            self._f.close()
+            raise
         self._has_str = {name: name in self._f for name in _STRING_COLUMNS}
         self._has_group = {
             group: any(name in self._f for name, _d, _f in columns)
@@ -529,29 +756,46 @@ class H5DatasetWriter:
                 f"Cannot append: the existing file stores {existing_dtype} "
                 f"pixels, not {self.pixel_dtype} - mixing the two would "
                 "give the samples two different value scales.")
-        # Before the adoption and the class rewrite below: a refused file
-        # is left exactly as found (M4).
+        # Every check first - the fixed-size and alignment ones, the other
+        # tools' columns, the classes - and only then is anything written:
+        # a refused file is left exactly as found (M4). The foreign columns
+        # used to be re-made before the class check, so an append refused
+        # for a class the project had lost had already changed the file
+        # (3.0.0).
         refusal = _fixed_size_refusal(f)
         if refusal:
             raise ValueError(refusal)
         self._validate_alignment()
-        self._adopt_foreign_columns()
+        foreign = self._foreign_columns()
         existing = list(f["classes"].asstr()[:]) if "classes" in f else []
         if existing != self.classes:
+            self._check_classes(existing)
+        # The append goes ahead.
+        self._adopt_foreign_columns(foreign)
+        if existing != self.classes:
             self._reconcile_classes(existing)
+        # The mask table, made on first use, takes the images' own storage,
+        # not this export's: the dialog locks both to the file's, but the
+        # writer used to make it with whatever it was handed (3.0.0).
+        images = f["images"]
+        if images.chunks:
+            self._chunk = int(images.chunks[0])
+        self._compression = images.compression
+        self._compression_opts = images.compression_opts
 
     # Aligned one-per-sample columns another tool added to the file - the
     # training side's curation mask ``removed`` (one bool per sample) -
     # kept in step on append: resized with the images and the new rows
     # given the column's zero (False: not removed). Left short, the
     # training side refused the whole file after the first append.
-    def _adopt_foreign_columns(self):
+    def _foreign_columns(self) -> list:
+        """The other tools' aligned columns, checked - changing nothing."""
         f = self._f
         rows = f["images"].shape[0]
         own = {"images", "classes", "labels", "gt", "split", "mask_pixels",
                "mask_sample", "mask_names"}
         own |= set(_STRING_COLUMNS) | set(_NUMERIC_COLUMNS)
-        self._foreign: list = []
+        foreign = []
         for name, node in list(f.items()):
             if (name in own or not isinstance(node, h5py.Dataset)
                     or node.ndim != 1 or node.dtype.kind not in "biuf"):
@@ -562,15 +806,22 @@ class H5DatasetWriter:
                     f"many samples it holds - images has {rows} but "
                     f"{name} has {node.shape[0]}; export to a new file "
                     "instead.")
-            if node.maxshape[0] is not None:
-                # Written at a fixed size (another tool's plain assignment):
-                # made resizable, as this writer's own columns are.
-                data = node[:]
-                dtype = node.dtype
-                del f[name]
-                f.create_dataset(name, data=data, maxshape=(None,),
-                                 dtype=dtype, chunks=(_META_CHUNK,))
-            self._foreign.append(name)
+            foreign.append(name)
+        return foreign
+
+    def _adopt_foreign_columns(self, foreign):
+        """Make every one of ``foreign`` grow with the images.
+
+        One that cannot grow past its length (another tool's plain
+        assignment, or a limited maxshape) is made again with no limit and
+        everything else kept - its type, values, chunking, filters, fill
+        value, attributes. It used to come back with this writer's own
+        storage and without its attributes (3.0.0).
+        """
+        for name in foreign:
+            if self._f[name].maxshape[0] is not None:
+                _make_growable(self._f, name)
+        self._foreign = list(foreign)
 
     def _validate_alignment(self):
         """Refuse to append to a file whose aligned columns disagree.
@@ -613,24 +864,13 @@ class H5DatasetWriter:
         Rows are therefore remapped by class *name*, which makes appending
         safe across added, inserted and reordered classes. The one case with
         no answer is a class that has left the project while rows in the file
-        still use it: those rows can't be renamed, so that is still refused.
+        still use it: those rows can't be renamed, so that is still refused -
+        by ``_check_classes``, before this is called.
         """
         f = self._f
         labels = f["labels"] if "labels" in f else None
         new_index = {name: i for i, name in enumerate(self.classes)}
         missing = [name for name in existing if name not in new_index]
-
-        if missing and labels is not None and labels.shape[0]:
-            gone = [existing.index(name) for name in missing]
-            in_use = self._used_indices(labels, gone)
-            stranded = sorted(name for name, i in zip(missing, gone)
-                              if i in in_use)
-            if stranded:
-                raise ValueError(
-                    "Cannot append: the file has samples labelled "
-                    f"{', '.join(repr(n) for n in stranded)}, which the "
-                    "project no longer has. Add the class back under the same "
-                    "name, or export to a new file.")
 
         # Missing classes that no row uses just fall off the list.
         self.dropped_classes = list(missing)
@@ -648,6 +888,25 @@ class H5DatasetWriter:
                     # the middle of a rewrite.
                     labels[start:stop] = lut[np.clip(block, 0, lut.size - 1)]
         self._write_classes()
+
+    def _check_classes(self, existing):
+        """Refuse the append when rows of the file use a class the new
+        list no longer has - before anything is written."""
+        f = self._f
+        labels = f["labels"] if "labels" in f else None
+        kept = set(self.classes)
+        missing = [name for name in existing if name not in kept]
+        if missing and labels is not None and labels.shape[0]:
+            gone = [existing.index(name) for name in missing]
+            in_use = self._used_indices(labels, gone)
+            stranded = sorted(name for name, i in zip(missing, gone)
+                              if i in in_use)
+            if stranded:
+                raise ValueError(
+                    "Cannot append: the file has samples labelled "
+                    f"{', '.join(repr(n) for n in stranded)}, which the "
+                    "project no longer has. Add the class back under the same "
+                    "name, or export to a new file.")
 
     @staticmethod
     def _used_indices(labels, candidates):
@@ -731,7 +990,8 @@ class H5DatasetWriter:
             maxshape=(None, self.height, self.width),
             dtype="uint8",
             chunks=(self._chunk, self.height, self.width),
-            compression=self._compression)
+            compression=self._compression,
+            compression_opts=self._compression_opts)
         f.create_dataset("mask_sample", shape=(0,), maxshape=(None,),
                          dtype="int64", chunks=(_META_CHUNK,))
         f.create_dataset(
@@ -819,13 +1079,7 @@ class H5DatasetWriter:
         columns = _NUMERIC_GROUPS[group]
         f = self._f
         if not self._has_group[group]:
-            first, _dtype, fill = columns[0]
-            values = self._num_bufs[first]
-            if isinstance(fill, float) and np.isnan(fill):
-                wanted = any(not np.isnan(v) for v in values)
-            else:
-                wanted = any(v != fill for v in values)
-            if not wanted:
+            if not self._group_wanted(group):
                 return
             self._has_group[group] = True
         for name, dtype, fill in columns:
@@ -836,6 +1090,104 @@ class H5DatasetWriter:
             f[name].resize(end, axis=0)
             f[name][self._n:end] = np.asarray(self._num_bufs[name],
                                               dtype=dtype)
+
+    def mark(self) -> tuple:
+        """Where the file stands now, for :meth:`rollback`: the rows and
+        mask rows added so far, buffered or written, and which of the
+        on-demand datasets exist or are owed to rows added already - a
+        column the next flush makes for rows buffered before the mark
+        holds their values, and must outlive a rollback to the mark."""
+        owed_str = {name: self._has_str[name] or any(self._str_bufs[name])
+                    for name in _STRING_COLUMNS}
+        owed_group = {group: self._has_group[group]
+                      or self._group_wanted(group)
+                      for group in _NUMERIC_GROUPS}
+        return (self._n + len(self._img_buf),
+                self._mask_n + len(self._mask_px_buf),
+                owed_str, owed_group,
+                "mask_pixels" in self._f or bool(self._mask_px_buf))
+
+    def _group_wanted(self, group: str) -> bool:
+        """Whether a buffered sample has a value in ``group`` - what makes
+        the next flush create it."""
+        first, _dtype, fill = _NUMERIC_GROUPS[group][0]
+        values = self._num_bufs[first]
+        if isinstance(fill, float) and np.isnan(fill):
+            return any(not np.isnan(v) for v in values)
+        return any(v != fill for v in values)
+
+    def _aligned_names(self) -> list:
+        """Every one-per-sample dataset the file holds now."""
+        f = self._f
+        return [name for name in (("images", "labels", "gt", "split")
+                                  + _STRING_COLUMNS + _NUMERIC_COLUMNS
+                                  + tuple(self._foreign))
+                if name in f]
+
+    def rollback(self, mark):
+        """Take back every sample and mask added since ``mark``.
+
+        What is still buffered is dropped; what a flush already wrote is
+        cut off again (a resize, which costs nothing like the write did),
+        and a column or the mask table made since is deleted - so the file
+        is as if those samples had never been offered. The export calls
+        this for an image that fails part way: its samples used to stay
+        in the file, unlisted and, for a mask with no name, uncounted
+        (3.0.0).
+        """
+        rows, masks, had_str, had_group, had_masks = mark
+        f = self._f
+        if rows >= self._n:
+            keep = rows - self._n
+            for buf in ((self._img_buf, self._lbl_buf, self._gt_buf,
+                         self._split_buf) + tuple(self._str_bufs.values())
+                        + tuple(self._num_bufs.values())):
+                del buf[keep:]
+            self._img_bytes = sum(getattr(a, "nbytes", 0)
+                                  for a in self._img_buf)
+        else:
+            for buf in ((self._img_buf, self._lbl_buf, self._gt_buf,
+                         self._split_buf) + tuple(self._str_bufs.values())
+                        + tuple(self._num_bufs.values())):
+                buf.clear()
+            self._img_bytes = 0
+            for name in self._aligned_names():
+                f[name].resize(rows, axis=0)
+            self._n = rows
+        if masks >= self._mask_n:
+            keep = masks - self._mask_n
+            for buf in (self._mask_px_buf, self._mask_row_buf,
+                        self._mask_name_buf):
+                del buf[keep:]
+            self._mask_bytes = sum(a.nbytes for a in self._mask_px_buf)
+        else:
+            for buf in (self._mask_px_buf, self._mask_row_buf,
+                        self._mask_name_buf):
+                buf.clear()
+            self._mask_bytes = 0
+            for name in ("mask_pixels", "mask_sample", "mask_names"):
+                if name in f:
+                    f[name].resize(masks, axis=0)
+            self._mask_n = masks
+        # Made since the mark for the taken-back rows alone (every row
+        # kept reads as its unset value there): gone again, so a later
+        # sample with a value makes it afresh, sized to the rows then
+        # written.
+        for name in _STRING_COLUMNS:
+            if self._has_str[name] and not had_str[name]:
+                if name in f:
+                    del f[name]
+                self._has_str[name] = False
+        for group, columns in _NUMERIC_GROUPS.items():
+            if self._has_group[group] and not had_group[group]:
+                for name, _dtype, _fill in columns:
+                    if name in f:
+                        del f[name]
+                self._has_group[group] = False
+        if not had_masks and "mask_pixels" in f:
+            for name in ("mask_pixels", "mask_sample", "mask_names"):
+                if name in f:
+                    del f[name]
 
     def close(self) -> int:
         """Flush, close the file and return the total sample count."""
@@ -974,12 +1326,23 @@ def _negative_split_pool(count, ratio, rng):
     return pool
 
 
+def _prepare_entry_named(entry) -> dict:
+    """A painted mask read for the export, or the reason it cannot be: its
+    window and runs (masks.prepare_entry), and the name it is written
+    under - asked for here, before any crop, not when the first crop it
+    touches is written."""
+    prepared = prepare_entry(entry)
+    if "name" not in prepared:
+        raise KeyError("name")
+    return prepared
+
+
 def export_image(writer, path, labels, height, width, overlap, channels,
                  split_value, class_to_index, hard_negative_index,
                  cancel_check=None, negative_ratio=None, rng=None,
                  positive_offset=DEFAULT_POSITIVE_OFFSET,
                  examples_only=False, location="", pixel_dtype="uint8",
-                 protect_labels=()):
+                 protect_labels=(), skipped_masks=None):
     """Extract one raster's examples and hard negatives into ``writer``.
 
     Returns ``(added, negative_counts, excluded)`` - the number of snippets
@@ -1020,6 +1383,16 @@ def export_image(writer, path, labels, height, width, overlap, channels,
     the per-raster display stretch (the historical behaviour, honouring
     ``channels``); "float32" writes one grayscale channel of native-scale
     values with NO stretch (see :func:`_float_window_pixels`).
+
+    Every painted mask is read before anything is written. One of an
+    exported label that cannot be read - its numbers wrong, or no name -
+    fails the image (raises) with nothing of it written; a name used to be
+    asked for only once the first crop it touched was being written, with
+    the crops before it already in. One of a label that is only
+    protected is left out instead, its ground still guarded, and why is
+    appended to ``skipped_masks`` (as "label <id>: <why>") when a list is
+    given: it used to fail the whole image for a label not even being
+    exported (3.0.0).
     """
     added = 0
     negative_counts = [0, 0, 0]
@@ -1046,10 +1419,18 @@ def export_image(writer, path, labels, height, width, overlap, channels,
     # is asked about every one of the nine crops of every label, and the
     # RLE parse in front of that read used to be repeated every time.
     exported = {id(lab) for lab in labels}
-    masked = list(labels) + [lab for lab in protect_labels or ()
-                             if id(lab) not in exported]
-    mask_entries = [prepare_entry(entry) for lab in masked
+    mask_entries = [_prepare_entry_named(entry) for lab in labels
                     for entry in getattr(lab, "masks", []) or []]
+    for lab in protect_labels or ():
+        if id(lab) in exported:
+            continue
+        for entry in getattr(lab, "masks", []) or []:
+            try:
+                mask_entries.append(_prepare_entry_named(entry))
+            except Exception as exc:  # noqa: BLE001 - left out, and said
+                if skipped_masks is not None:
+                    skipped_masks.append(
+                        f"label {getattr(lab, 'id', '?')}: {exc}")
 
     # Opened as the canvas opens: without listing the folder for sidecars
     # (2.6 ms against 0.4 ms per open in a folder of 13,000).
@@ -1177,21 +1558,42 @@ class H5ExportWorker(QObject):
         self._cancelled = True
 
     def process(self):
-        """Build the dataset and emit a summary (or an error)."""
+        """Build the dataset and emit a summary (or an error).
+
+        An image that fails part way is taken back out of the file
+        (H5DatasetWriter.rollback), so the samples counted are the samples
+        written; the summary's ``skipped_masks`` lists the unreadable masks
+        of labels that were only protected, left out (3.0.0).
+        """
         opts = self._options
-        classes = opts["classes"]
-        class_to_index = {name: i for i, name in enumerate(classes)}
-        hard_negative_index = classes.index(HARD_NEGATIVE)
         writer = None
         errors = []
-        negative_ratio = (opts.get("negative_ratio")
-                          if opts.get("split_negatives") else None)
+        skipped_masks = []
         # One generator for the whole export, so each image's negatives are
         # shuffled independently but the run stays self-contained.
         rng = np.random.default_rng()
         negative_counts = [0, 0, 0]
         excluded = 0
         try:
+            # Inside the try: a class list without hard_negative used to
+            # raise out of process() before any signal, and the export
+            # never finished (3.0.0).
+            classes = opts["classes"]
+            class_to_index = {name: i for i, name in enumerate(classes)}
+            if HARD_NEGATIVE not in classes:
+                # In these words whatever the Python: 3.14's list.index
+                # no longer names the value.
+                raise ValueError(f"'{HARD_NEGATIVE}' is not in list")
+            hard_negative_index = classes.index(HARD_NEGATIVE)
+            split_value = opts["split_value"]
+            if split_value not in (0, 1, 2):
+                # -1 used to count the negatives as test (the list's end)
+                # and write 255 in the split column (3.0.0).
+                raise ValueError(
+                    "split_value must be 0 (train), 1 (validate) or 2 "
+                    f"(test), not {split_value!r}.")
+            negative_ratio = (opts.get("negative_ratio")
+                              if opts.get("split_negatives") else None)
             writer = H5DatasetWriter(
                 self._out_path, opts["height"], opts["width"],
                 opts["channels"], classes,
@@ -1199,7 +1601,10 @@ class H5ExportWorker(QObject):
                 compression=opts.get("compression"),
                 overlap=opts.get("overlap"),
                 split_negatives=opts.get("split_negatives"),
-                negative_ratio=opts.get("negative_ratio"),
+                # Recorded only when it was used: the spin boxes' values
+                # with the split off were written as the file's ratio
+                # (3.0.0).
+                negative_ratio=negative_ratio,
                 positive_offset=opts.get("positive_offset"),
                 pixel_dtype=opts.get("pixel_dtype", "uint8"))
             total_images = len(self._images)
@@ -1211,11 +1616,13 @@ class H5ExportWorker(QObject):
                 if not os.path.exists(request.path):
                     errors.append((request.path, "file not found"))
                     continue
+                mark = writer.mark()
+                notes = []
                 try:
                     added, negatives, dropped = export_image(
                         writer, request.path, request.labels,
                         opts["height"], opts["width"],
-                        opts["overlap"], opts["channels"], opts["split_value"],
+                        opts["overlap"], opts["channels"], split_value,
                         class_to_index, hard_negative_index,
                         cancel_check=lambda: self._cancelled,
                         negative_ratio=negative_ratio, rng=rng,
@@ -1224,16 +1631,21 @@ class H5ExportWorker(QObject):
                         examples_only=request.examples_only,
                         location=request.location,
                         pixel_dtype=opts.get("pixel_dtype", "uint8"),
-                        protect_labels=request.protect)
-                    samples += added
-                    excluded += dropped
-                    # split_idx, not i: reusing the outer image index here
-                    # left it stuck at 2 after the first image with negatives,
-                    # so every later progress signal reported a stale index.
-                    for split_idx, count in enumerate(negatives):
-                        negative_counts[split_idx] += count
+                        protect_labels=request.protect,
+                        skipped_masks=notes)
                 except Exception as e:  # noqa: BLE001 - report, keep going
+                    # Nothing of a failed image stays in the file.
+                    writer.rollback(mark)
                     errors.append((request.path, str(e)))
+                    continue
+                samples += added
+                excluded += dropped
+                # split_idx, not i: reusing the outer image index here
+                # left it stuck at 2 after the first image with negatives,
+                # so every later progress signal reported a stale index.
+                for split_idx, count in enumerate(negatives):
+                    negative_counts[split_idx] += count
+                skipped_masks.extend((request.path, note) for note in notes)
             added_classes = writer.added_classes
             dropped_classes = writer.dropped_classes
             total = writer.close()
@@ -1241,6 +1653,7 @@ class H5ExportWorker(QObject):
             self.finished.emit(
                 {"total": total, "path": self._out_path,
                  "cancelled": self._cancelled, "errors": errors,
+                 "skipped_masks": skipped_masks,
                  "added_classes": added_classes,
                  "dropped_classes": dropped_classes,
                  "split_negatives": bool(negative_ratio),
@@ -1884,10 +2297,7 @@ class H5ExportDialog(QDialog):
             self._append_note.setText(self._path_refusal)
             return
         self._append_note.setStyleSheet("color: #0066cc;")
-        if text and os.path.exists(text):
-            self._append_note.setText("Existing file - snippets will be appended.")
-        else:
-            self._append_note.setText("")
+        self._append_note.setText(existing_file_note(text))
 
     def _choose_file(self):
         """Pick an output .h5 (new or existing to append to)."""

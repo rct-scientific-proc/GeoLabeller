@@ -658,5 +658,9 @@ class Learner:
                 {c: float(p[j]) for j, c in enumerate(self._classes)})
         progress("Suggesting", len(kept), len(kept))
         if self.report is not None:
+            # This call's chips, not a running total: Model Review's
+            # suggest-again on another file reports that file alone. A
+            # caller that suggests in batches totals them itself, as
+            # confidence_review.ratings.Trainer does.
             self.report.suggested = len(kept)
         return results

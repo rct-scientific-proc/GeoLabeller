@@ -80,6 +80,11 @@ MASK_WORKLIST = Worklist(
     nothing_left="All of these snippets have a mask. Nothing left to do.",
     none_done="No snippet here has a mask yet.")
 
+# Add Mask's and Delete's tooltips: their own (Delete has none), or why
+# they cannot be used.
+_ADD_TIP = "Add a mask with the name above and start painting it."
+_READ_ONLY_TIP = "The image could not be read, so its masks are read-only."
+
 # Where Allow Overlap is remembered. The key keeps the name it had when
 # this was the Mask Editor window, so the choice carried over to 2.0.0.
 _OVERLAP_KEY = "mask_editor/allow_overlap"
@@ -142,6 +147,10 @@ class MaskEditor(QWidget):
         # readout after a stroke then costs the stroke's pixels only.
         self._raw_totals = None
         self._raw_nodata = None                   # its declared nodata
+        # The snippet's image would not open (nothing is editable), and
+        # its masks whose runs will not decode (kept as stored).
+        self._unreadable = False
+        self._undecodable: set = set()
         # Image (width, height) by path - one header read each, so every
         # stroke can serialize against the full image without touching disk.
         self._image_dims: "dict[str, tuple | None]" = {}
@@ -304,6 +313,7 @@ class MaskEditor(QWidget):
         self.canvas.polygon_drawn.connect(self._on_polygon_drawn)
         self.canvas.wand_changed.connect(self._on_wand_changed)
         self.canvas.wand_finished.connect(self._on_wand_finished)
+        self.canvas.tool_changed.connect(self._on_tool_changed)
         self.canvas.set_tolerance(self.tolerance_spin.value())
         self.tolerance_spin.valueChanged.connect(self.canvas.set_tolerance)
         self.canvas.tolerance_changed.connect(self.tolerance_spin.setValue)
@@ -368,8 +378,7 @@ class MaskEditor(QWidget):
 
         buttons = QHBoxLayout()
         self.add_button = QPushButton("Add Mask")
-        self.add_button.setToolTip(
-            "Add a mask with the name above and start painting it.")
+        self.add_button.setToolTip(_ADD_TIP)
         self.add_button.clicked.connect(self._on_add_mask)
         buttons.addWidget(self.add_button)
         self.delete_button = QPushButton("Delete")
@@ -762,10 +771,11 @@ class MaskEditor(QWidget):
                        self.grow_button, self.shrink_button,
                        self.specks_button):
             button.setEnabled(editable)
-        tip = ("" if editable else
-               "The image could not be read, so its masks are read-only.")
-        for button in (self.add_button, self.delete_button):
-            button.setToolTip(tip)
+        # Readable again, the buttons' own tooltips come back: they were
+        # cleared, and Add Mask's was lost after the first readable
+        # snippet (3.0.0).
+        self.add_button.setToolTip(_ADD_TIP if editable else _READ_ONLY_TIP)
+        self.delete_button.setToolTip("" if editable else _READ_ONLY_TIP)
 
     def _on_label_point_picked(self, x: float, y: float):
         """The Move tool clicked the snippet: say where on the IMAGE."""
@@ -901,10 +911,14 @@ class MaskEditor(QWidget):
             self._set_name_note("Type or pick a mask name first.")
             return
         self._set_name_note("")
-        if name in self._layers:
+        if name in self._layers or name in self._undecodable:
             # Already here: select it rather than refusing. The button
             # means "paint this mask", and an error box in the middle of
             # a run of snippets is worse than doing the obvious thing.
+            # A mask whose runs will not decode is here too, and is put
+            # in hand the same way (it cannot be painted): it used to be
+            # added a second time, stored twice, and the next Delete
+            # raised KeyError (3.0.0).
             self.canvas.set_active(name)
             self._refresh_mask_list(select=name)
             self._refresh_stats()
@@ -916,6 +930,8 @@ class MaskEditor(QWidget):
         self.canvas.set_layers(self._layers, self._order, name)
         self._refresh_mask_list(select=name)
         self._emit_masks()
+        # The readout is the new mask's now, not the last one's (3.0.0).
+        self._refresh_stats()
 
     def _set_name_note(self, text: str):
         self.name_note.setText(text)
@@ -1018,6 +1034,13 @@ class MaskEditor(QWidget):
         region[rows, cols] = part
         self._wand_pending = (name, region, erase)
         self.canvas.set_preview(region, erase)
+
+    def _on_tool_changed(self, _tool: str):
+        """Another tool (or the same again): a wand press under way is
+        given up, and what it would have done with it. Kept until the
+        next press, it did nothing - the canvas had dropped the press -
+        but held a region the size of the window (3.0.0)."""
+        self._wand_pending = None
 
     def _on_wand_finished(self):
         """The wand was let go: what was shown is done. Like a stroke -

@@ -124,6 +124,8 @@ class MaskPaintCanvas(QWidget):
     wand_finished = pyqtSignal()
     # The wand's tolerance, as a drag changes it.
     tolerance_changed = pyqtSignal(int)
+    # set_tool was called: the tool now in hand.
+    tool_changed = pyqtSignal(str)
     # The zoom, and whether it is one the user set (and so is kept).
     zoom_changed = pyqtSignal(float, bool)
 
@@ -344,12 +346,25 @@ class MaskPaintCanvas(QWidget):
 
     def set_tool(self, tool: str):
         """TOOL_PAINT, TOOL_POLYGON, TOOL_WAND, TOOL_ORIENT, TOOL_MEASURE
-        or TOOL_MOVE - or TOOL_NONE, nothing in hand."""
+        or TOOL_MOVE - or TOOL_NONE, nothing in hand.
+
+        A brush stroke under way ends as another tool is taken up, its
+        paint kept and committed (stroke_finished), as when the snippet
+        changes under it. It used to go on painting with the other tool
+        in hand, stop while an Orientation or Size line was drawn, then
+        jump to where the pointer had got to (3.0.0). A shape being
+        clicked out and a wand press are given up."""
+        if self._painting and tool != self._tool:
+            self._painting = False
+            self._last_pos = None
+            self.end_stroke()
+            self.stroke_finished.emit()
         self._tool = tool
         self._line_start = self._line_now = None
         self._polygon, self._polygon_cursor = [], None
         self._wand, self._preview = None, None
         self.update()
+        self.tool_changed.emit(tool)
 
     def arrow(self) -> "tuple | None":
         return self._arrow

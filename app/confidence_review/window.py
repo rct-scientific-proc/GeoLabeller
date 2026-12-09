@@ -113,6 +113,9 @@ class SuggestWindow(QWidget):
         self.loader = SnippetLoader(self)
         self.loader.ready.connect(self._on_snippet)
         self._setup_ui()
+        # The boxes hold their choices from the start ("All classes",
+        # "Every rating"...), not empty until a training (3.0.0).
+        self._fill_filters()
         self._restore_settings()
         self._start_probe()
         self._show_state()
@@ -714,7 +717,8 @@ class SuggestWindow(QWidget):
         box.setIcon(QMessageBox.Question)
         box.setWindowTitle("Suggested Confidence Ratings")
         box.setText(f"You rated {n} snippet{'' if n == 1 else 's'} here "
-                    "that are not in the project yet.")
+                    f"that {'is' if n == 1 else 'are'} not in the project "
+                    "yet.")
         box.setInformativeText("Write those ratings to the project?")
         box.setStandardButtons(
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)

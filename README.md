@@ -8,8 +8,14 @@ per-object masks, and export training data as HDF5 or GeoTIFF crops.
 ## Installation
 
 **Windows**: download the MSI installer from the
-[latest GitHub release](../../releases/latest). It upgrades an existing
-install in place.
+[latest GitHub release](../../releases/latest),
+`GeoLabeller-X.Y.Z-win64.msi`. It upgrades an existing install in place.
+
+From 3.0.0 a release page also carries `GeoLabeller-Slim-X.Y.Z-win64.msi`:
+GeoLabeller Slim, the same tool written in C++, smaller and needing no
+Python. It is a separate program, installed beside this one, that opens
+the same project files. It is not free software and its source is not in
+this repository; its licence is shown by its installer.
 
 **From source** (any platform):
 

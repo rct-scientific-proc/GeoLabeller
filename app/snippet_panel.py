@@ -1,10 +1,10 @@
 """The snippet sidebar: every label as its exported pixels, in one column.
 
 A vertical stack of un-warped snippets on the right of the window, filtered
-to all labels, one class, or only linked labels. Each entry shows what the
-HDF5/sub-image exports would write for that label (the snippet service
-guarantees the framing and stretch are identical), so this doubles as an
-export preview.
+to all labels, one class, or only linked labels. Each entry is framed as
+the HDF5/sub-image exports frame that label (the snippet service shares
+their centring rule), so this doubles as a preview of what they take; it
+is drawn with the image's Display Settings, as the map is.
 
 Double-click or "Zoom to" reveals the label on the canvas - main_window owns
 that (it must ensure the image is loaded and toggled on), the panel only
@@ -72,8 +72,8 @@ class SnippetPanel(QWidget):
         header = QLabel("Snippets")
         header.setStyleSheet("font-weight: bold; padding: 4px;")
         header.setToolTip(
-            "Each label as the exports would write it: raw source pixels, "
-            "export framing and stretch.")
+            "Each label's snippet: un-warped, framed as the exports frame "
+            "it, and drawn with its image's Display Settings.")
         layout.addWidget(header)
 
         controls = QHBoxLayout()

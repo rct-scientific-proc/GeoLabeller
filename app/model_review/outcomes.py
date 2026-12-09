@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from .ledger import NOTE_KEYS, OUTCOME_KEY, image_key, outcome_to_dict
@@ -97,12 +98,15 @@ def write_outcomes(path, outcomes: dict, misplaced=None,
             changed += 1
     if not changed:
         return 0
+    # The team's own characters kept, not escaped: the file stays theirs
+    # to read (2.9.6) - but half a surrogate pair, which a \ud800 escape
+    # reads as and UTF-8 cannot hold, is U+FFFD (3.0.0: the write raised
+    # UnicodeEncodeError, and every verdict after it went unnoted).
+    text = whole_characters(json.dumps(data, indent=1, ensure_ascii=False))
     temp = path.with_name(path.name + ".tmp")
     try:
         with open(temp, "w", encoding="utf-8") as handle:
-            # The team's own characters kept, not escaped: the file stays
-            # theirs to read (2.9.6).
-            json.dump(data, handle, indent=1, ensure_ascii=False)
+            handle.write(text)
         os.replace(temp, path)
     finally:
         # Only a write that failed leaves one: a read-only file, which
@@ -110,6 +114,16 @@ def write_outcomes(path, outcomes: dict, misplaced=None,
         # would gain a copy of itself beside it at every open.
         temp.unlink(missing_ok=True)
     return changed
+
+
+_HALF_PAIRS = re.compile("[\ud800-\udfff]")
+
+
+def whole_characters(text: str) -> str:
+    """``text`` with every half of a surrogate pair - all a decoded
+    JSON string can hold of one: json pairs two halves that meet - as
+    U+FFFD, the character a UTF-8 reader makes of one (3.0.0)."""
+    return _HALF_PAIRS.sub("\ufffd", text)
 
 
 def note_into(record: dict, verdict):

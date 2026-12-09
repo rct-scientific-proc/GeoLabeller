@@ -61,7 +61,8 @@ from .h5_export import (EXAMPLES_ALL, EXAMPLES_OBJECT,
                         ExportImage, H5ExportDialog, H5ExportWorker,
                         HARD_NEGATIVE, NEGATIVES_ALL, NEGATIVES_FLAGGED,
                         NEGATIVES_SAME, NEGATIVES_VISIBLE, centered_window,
-                        estimate_export)
+                        estimate_export, listed_problems, load_last_options,
+                        save_last_options)
 from .debug_log import debug, debug_log, DebugConsole
 from .shortcuts import SHIFTED_DIGITS, ShortcutsDialog
 from . import (display_settings, duplicates, gdal_config, identity,
@@ -73,7 +74,7 @@ from .history import EditHistory
 from .orientation_math import pixel_angle_from_heading
 from .display_dialog import DisplaySettingsDialog
 from .gt_import import apply_import, confirm_import, plan_import
-from .model_review.importer import apply_verdicts
+from .model_review.importer import apply_verdicts, name_kept_labels
 from .model_review.window import ModelReviewWindow
 from .model_review.learner import checked as learning_checked
 from .confidence_review.ratings import SUGGESTED_KEY
@@ -540,7 +541,8 @@ class MainWindow(QMainWindow):
         self._recovery_dirty = True
         # Last-used export settings, so a re-export doesn't start from scratch.
         # An existing target file's own settings still take precedence.
-        self._h5_last_options: dict = {}
+        # Kept in the settings, so a restart remembers them too (3.0.0).
+        self._h5_last_options: dict = load_last_options()
 
 
         self._setup_ui()
@@ -4548,9 +4550,10 @@ class MainWindow(QMainWindow):
         # Labeled Images panel nor the sidebar shows one (hunt P1,
         # 2.10.2; see _on_reviews_changed).
         n = len(labels)
+        counted = f"{n} label{'' if n == 1 else 's'}"
         self.statusBar.showMessage(
-            f"Confidence cleared for {n} labels" if not value
-            else f"{n} labels rated {value} of 5", 3000)
+            f"Confidence cleared for {counted}" if not value
+            else f"{counted} rated {value} of 5", 3000)
 
     def _on_confidence_changed(self, label_id, value):
         """Store a rating (1-5) the Snippet Editor reports; 0 clears it."""
@@ -6380,6 +6383,7 @@ class MainWindow(QMainWindow):
             window = self._model_review = ModelReviewWindow(
                 lambda: self.project)
             window.import_requested.connect(self._import_model_review)
+            window.memory_moved.connect(self._mark_unsaved)
             window.class_requested.connect(self._add_class_from_review)
             window.save_requested.connect(self._save_project)
             window.undo_requested.connect(self._undo)
@@ -6565,8 +6569,12 @@ class MainWindow(QMainWindow):
             added = [i for i in result.label_ids
                      if i not in result.changed_ids
                      and i not in result.as_new_ids]
-            removed_old, _new, duplicates_text = self._settle_duplicates(
-                added, "Already here", source)
+            pairs = duplicates.find_overlaps(self.project, added,
+                                             duplicates.distance_px())
+            removed_old, removed_new, duplicates_text = (
+                self._settle_duplicates(added, "Already here", source))
+            # A note names the label kept, not a duplicate removed (3.0.0).
+            name_kept_labels(result, self.project, pairs, removed_new)
         if self._model_review is not None:
             self._model_review.record_outcomes(result.outcomes)
         self._update_class_combo()
@@ -6997,6 +7005,7 @@ class MainWindow(QMainWindow):
                 if key in self._h5_last_options:
                     remembered[key] = self._h5_last_options[key]
         self._h5_last_options = remembered
+        save_last_options(remembered)
         self._h5_rejected = self._rejected_on(img.path for img in images)
         options["classes"] = list(self.project.classes) + [HARD_NEGATIVE]
         self._start_h5_worker(out_path, images, options)
@@ -7073,10 +7082,14 @@ class MainWindow(QMainWindow):
             msg += ("\n\nUnused class(es) dropped from the file's class list: "
                     + ", ".join(dropped) + ".")
         errors = result.get("errors") or []
+        skipped = result.get("skipped_masks") or []
+        if skipped:
+            msg += (f"\n\n{len(skipped)} unreadable mask(s) of labels not "
+                    "exported were left out:\n" + listed_problems(skipped))
         if errors:
             msg += (f"\n\n{len(errors)} image error(s):\n"
-                    + "\n".join(f"- {os.path.basename(p)}: {e}"
-                                for p, e in errors[:5]))
+                    + listed_problems(errors))
+        if errors or skipped:
             QMessageBox.warning(self, "HDF5 Export", msg)
         else:
             QMessageBox.information(self, "HDF5 Export", msg)

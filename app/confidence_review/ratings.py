@@ -288,8 +288,11 @@ class Trainer:
 def capped(rated: list, per_rating: "int | None" = None) -> list:
     """``rated`` - [(View, rating)] - with at most ``per_rating`` examples
     of a rating, taken evenly through them (so no image or stretch of the
-    survey is all that is learned from)."""
+    survey is all that is learned from). A limit of 0 or less keeps
+    nothing (3.0.0: it divided by zero)."""
     limit = EXAMPLES_PER_RATING if per_rating is None else per_rating
+    if limit <= 0:
+        return []
     by_rating: dict = {}
     for item in rated:
         by_rating.setdefault(item[1], []).append(item)

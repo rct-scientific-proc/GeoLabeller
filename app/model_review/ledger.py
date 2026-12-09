@@ -34,9 +34,12 @@ OUTCOME_KEY = "review"
 
 def outcome_from_record(record) -> "dict | None":
     """The note a file record carries, checked: {"became", "label_id",
-    "by", "at"} with became a class or IGNORE, and "label_x" / "label_y"
-    when the note has them (2.10.1); None for none, or one that cannot
-    be read."""
+    "by", "at", "source"} with became a class or IGNORE, and "label_x" /
+    "label_y" when the note has them (2.10.1); None for none, or one that
+    cannot be read. A label id that is an infinite number raises
+    OverflowError, which the window says as the file's fault; a place
+    beyond a float (an integer of hundreds of digits) is no place, as an
+    infinite one is (3.0.0: it raised OverflowError out of the reader)."""
     if not isinstance(record, dict):
         return None
     note = record.get(OUTCOME_KEY)
@@ -51,10 +54,11 @@ def outcome_from_record(record) -> "dict | None":
     except (TypeError, ValueError):
         label_id = None
     found = {"became": became.strip(), "label_id": label_id,
-             "by": str(note.get("by") or ""), "at": str(note.get("at") or "")}
+             "by": str(note.get("by") or ""), "at": str(note.get("at") or ""),
+             "source": str(note.get("source") or "")}
     try:
         x, y = float(note["label_x"]), float(note["label_y"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return found
     if math.isfinite(x) and math.isfinite(y):
         found["label_x"], found["label_y"] = x, y
@@ -63,13 +67,16 @@ def outcome_from_record(record) -> "dict | None":
 
 # Every key outcome_to_dict may write: a note's other keys are another
 # tool's, and a write keeps them (outcomes.note_into, 2.10.3).
-NOTE_KEYS = ("became", "label_id", "label_x", "label_y", "by", "at")
+NOTE_KEYS = ("became", "label_id", "label_x", "label_y", "by", "at",
+             "source")
 
 
 def outcome_to_dict(verdict) -> dict:
     """The note as written: what the chip became, the label it made or
     took over and where that label was when the note was written -
-    pixels at the project's resolution (2.10.1) - who and when."""
+    pixels at the project's resolution (2.10.1) - who and when; and,
+    for a note moved in from a project's old memory, the name of the
+    review file the verdict was given in, as that memory had it (3.0.0)."""
     note = {"became": verdict.became}
     if verdict.label_id is not None:
         note["label_id"] = int(verdict.label_id)
@@ -80,6 +87,8 @@ def outcome_to_dict(verdict) -> dict:
         note["by"] = verdict.by
         if verdict.at:
             note["at"] = verdict.at
+    if verdict.source:
+        note["source"] = verdict.source
     return note
 
 
@@ -142,9 +151,13 @@ class Verdict:
             became = str(data["became"])
         except (KeyError, TypeError, ValueError):
             return None
+        except OverflowError:
+            # An integer beyond a float: no centre, as an infinite one
+            # (3.0.0; it refused the whole project).
+            return None
         try:
             score = float(data.get("score", 0.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             score = 0.0             # a score is a detail; the verdict is not
         if not image or not became or not (math.isfinite(x)
                                            and math.isfinite(y)):

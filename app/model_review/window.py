@@ -48,6 +48,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox,
                              QToolButton, QVBoxLayout, QWidget)
 
 from .. import identity, recent
+from ..class_editor import RESERVED_CLASS, reserved_name_warning
 from ..settings_scope import settings as app_settings
 from ..shortcuts import SHIFTED_DIGITS
 from ..snippets import SnippetLoader, snippet_frame
@@ -71,7 +72,8 @@ from dataclasses import replace
 
 from .ledger import DEFAULT_TOLERANCE_PX, IGNORE, LedgerIndex, Verdict
 from . import labelled, outcomes
-from .source import by_class, called, match_candidates, read_candidates
+from .source import (READ_ERRORS, by_class, called, match_candidates,
+                     read_candidates)
 
 CAPTION_PX = 20                 # the strip under each chip's picture
 GRID_SPACING = 8
@@ -444,8 +446,15 @@ def _made_after(label, note) -> bool:
     """Was the label created after the note was written - both times
     known and readable (the label's attribution "created", the note's
     "at"; UTC, as identity.now writes them)? An import's label carries
-    its note's own stamp, so is never after it (retest 2026-11-16 R1)."""
-    made = (getattr(label, "attribution", None) or {}).get("created") or {}
+    its note's own stamp, so is never after it (retest 2026-11-16 R1).
+    An attribution or a "created" that is not a mapping says no time: the
+    loader drops such a value, but a label made in memory may hold one
+    (3.0.0: AttributeError)."""
+    attribution = getattr(label, "attribution", None)
+    made = (attribution.get("created")
+            if isinstance(attribution, dict) else None)
+    if not isinstance(made, dict):
+        return False
     try:
         times = [datetime.fromisoformat(text) for text in (made.get("at"),
                                                            note.at)]
@@ -456,12 +465,26 @@ def _made_after(label, note) -> bool:
     return created > written
 
 
+def _holds(note, entry) -> bool:
+    """Does the file's note on a chip say what an entry of the project's
+    old memory says - the entry moved in at an earlier open, whose
+    project was not saved after it (3.0.0)? What the move copies and the
+    file keeps: the verdict, the label, who - and when, which a note
+    keeps only beside a name."""
+    return (note.became == entry.became and note.label_id == entry.label_id
+            and note.by == entry.by
+            and (not entry.by or note.at == entry.at))
+
+
 class ModelReviewWindow(QWidget):
     """The window. ``project_getter()`` returns the current project."""
 
     # (chips with a verdict, the file's name): make them labels, please.
     import_requested = pyqtSignal(list, str)
     class_requested = pyqtSignal(str)       # add this class to the project
+    # The project's old memory (5.0 to 5.2) lost entries to the review
+    # file, which holds their notes now: the project has changed (3.0.0).
+    memory_moved = pyqtSignal()
     save_requested = pyqtSignal()
     undo_requested = pyqtSignal()
     redo_requested = pyqtSignal()
@@ -1086,6 +1109,7 @@ class ModelReviewWindow(QWidget):
 
         A verdict naming a class the project no longer has is taken
         back: importing it would quietly put the class back."""
+        renamed = list(names) != self._project_classes
         self._project_classes = list(names)
         self._colours = list(colours or [])
         self._colour_by_name = {
@@ -1101,7 +1125,11 @@ class ModelReviewWindow(QWidget):
                     and chip.verdict not in self._classes]
         for chip in orphaned:
             chip.verdict = None
-        self._reference_dirty = True
+        if renamed or orphaned:
+            # Not at every call (3.0.0): an import calls this between its
+            # notes and its rebuild, and the strip asked for its
+            # pictures twice, the first batch cancelled by the rebuild.
+            self._reference_dirty = True
         if orphaned:
             n = len(orphaned)
             self._note = (f"{n} verdict{'' if n == 1 else 's'} of a class "
@@ -1146,7 +1174,9 @@ class ModelReviewWindow(QWidget):
             return False
         try:
             candidates, malformed = read_candidates(path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except READ_ERRORS as exc:
+            # An infinite label id in a note too (3.0.0): its
+            # OverflowError escaped, and the window never said why.
             self._say(f"Could not read {name} as a file of chips.\n\n"
                       f"{type(exc).__name__}: {exc}")
             return False
@@ -1225,9 +1255,20 @@ class ModelReviewWindow(QWidget):
             if (earlier is not None and chip.held is not None
                     and None in places.get(chip.key, (None, None))):
                 notes[chip.key] = earlier
-        if not notes:
-            return
-        written = self._write_outcomes(notes, quiet=not moved)
+        written = bool(notes) and self._write_outcomes(notes,
+                                                       quiet=not moved)
+        # The old memory's entries the file holds now go from the
+        # project - those moved in, once written; those it held already
+        # - and the rest stay, written back at every save, until their
+        # own file is opened (3.0.0: all went at the next save).
+        gone = {id(entry) for entry in getattr(self, "_moved_before", ())}
+        if written:
+            gone |= {id(entry)
+                     for entry in getattr(self, "_moving", {}).values()}
+        memory = getattr(self._project(), "model_review", None)
+        if gone and memory:
+            memory[:] = [entry for entry in memory if id(entry) not in gone]
+            self.memory_moved.emit()
         if moved:
             n = len(moved)
             self.note(f"{n} note{'' if n == 1 else 's'} moved from the "
@@ -1240,14 +1281,26 @@ class ModelReviewWindow(QWidget):
         chips the file has no note on: each takes the entry's note, the
         best matches first - the chip's group, then the class the model
         called it, then the nearest - and one entry answers for one
-        chip (2.8.14). {chip key: the note} for the file."""
+        chip (2.8.14). {chip key: the note} for the file.
+
+        The note keeps the file the verdict was given in, which Details
+        says (3.0.0: it was dropped). Which entry answered for which
+        chip is kept (``_moving``), with the entries the file holds the
+        notes of already (``_moved_before``: _holds - one per chip the
+        file has a note on, none answering for another chip): they go
+        from the project once the file holds their notes (_note_places,
+        3.0.0 - "Keep them until moved")."""
+        self._moving: dict = {}
+        self._moved_before: list = []
         memory = getattr(project, "model_review", None) or []
         if not memory:
             return {}
         index = LedgerIndex(memory, float(self.tolerance_spin.value()))
         pairs = []
+        noted = []
         for chip in chips:
             if chip.earlier is not None:
+                noted.append(chip)
                 continue
             for goodness, entry in index.candidates(
                     chip.image_name, chip.source_x, chip.source_y,
@@ -1264,9 +1317,18 @@ class ModelReviewWindow(QWidget):
                 image=chip.image_name, pixel_x=chip.source_x,
                 pixel_y=chip.source_y, predicted=chip.predicted,
                 score=float(chip.score), became=entry.became,
-                label_id=entry.label_id, by=entry.by, at=entry.at,
-                group=chip.group or "")
+                source=entry.source, label_id=entry.label_id, by=entry.by,
+                at=entry.at, group=chip.group or "")
             moved[key] = chip.earlier
+            self._moving[key] = entry
+        for chip in noted:
+            for _goodness, entry in index.candidates(
+                    chip.image_name, chip.source_x, chip.source_y,
+                    chip.predicted, chip.group):
+                if id(entry) not in taken and _holds(chip.earlier, entry):
+                    taken.add(id(entry))
+                    self._moved_before.append(entry)
+                    break
         return moved
 
     def file_path(self) -> str:
@@ -2436,10 +2498,20 @@ class ModelReviewWindow(QWidget):
         name = identity.clean(self._ask_class_name())
         if not name:
             return
+        if name == RESERVED_CLASS and name not in self._classes:
+            # The HDF5 export's own class, refused as Edit Classes,
+            # Rename Class and the Snippet Editor refuse it (3.0.0).
+            self._refuse_reserved()
+            return
         if name not in self._classes:
             self.class_requested.emit(name)
         if name in self._classes:
             self.set_active(name)
+
+    def _refuse_reserved(self):
+        """The reserved name's message; a method of its own so tests can
+        answer it."""
+        reserved_name_warning(self)
 
     def _ask_class_name(self) -> str:
         """The Add class box; a method of its own so tests can answer it."""
