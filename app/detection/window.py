@@ -526,12 +526,13 @@ class FindObjectsWindow(QWidget):
 
     def _ask_save_weights(self, start: str) -> str:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Weights", start, "Detector weights (*.pt)")
+            self, "Save Weights", start, "Detector weights (*.h5)")
         return path
 
     def _ask_load_weights(self, start: str) -> str:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Weights", start, "Detector weights (*.pt)")
+            self, "Load Weights", start,
+            "Detector weights (*.h5 *.pt);;All files (*)")
         return path
 
     # -- what the project says -------------------------------------------------
@@ -560,9 +561,9 @@ class FindObjectsWindow(QWidget):
         if path != self._model_for:
             self._forget_model()
             self._model_for = path
-            if path is not None and \
-                    detections.detector_path(path).exists():
-                self._load_model(detections.detector_path(path))
+            kept = detections.kept_detector(path) if path else None
+            if kept is not None:
+                self._load_model(kept)
         self._show_set()
         self._show_model()
         self._enable()
@@ -682,10 +683,10 @@ class FindObjectsWindow(QWidget):
         self._enable()
         # A detector beside the project waits for PyTorch to be read.
         path = self._project_path()
-        if (device is not None and self._model is None and path is not None
-                and path == self._model_for and not self._closing
-                and detections.detector_path(path).exists()):
-            self._load_model(detections.detector_path(path))
+        kept = detections.kept_detector(path) if path else None
+        if (device is not None and self._model is None and kept is not None
+                and path == self._model_for and not self._closing):
+            self._load_model(kept)
 
     def _enable(self):
         busy = self._worker is not None
@@ -889,7 +890,7 @@ class FindObjectsWindow(QWidget):
         project = self._project_path() or ""
         start = Path(project).with_name(
             f"{Path(project).stem}-{self._model.spec.metres:g}m-"
-            f"{self._model.spec.pixels}px.pt") if project else ""
+            f"{self._model.spec.pixels}px.h5") if project else ""
         picked = self._ask_save_weights(str(start))
         if not picked:
             return

@@ -34,6 +34,57 @@ def default_step(spec) -> float:
     return max(4.0, spec.pixels / 6.0)
 
 
+def tile_rects(width: int, height: int,
+               core: int = SCAN_CORE) -> list[tuple[int, int, int, int]]:
+    """The scan's tiles of a resampled picture ``width`` x ``height``:
+    (x0, y0, x1, y1), row by row."""
+    columns = max(1, int(np.ceil(width / core)))
+    rows = max(1, int(np.ceil(height / core)))
+    return [(c * core, r * core, min(width, (c + 1) * core),
+             min(height, (r + 1) * core))
+            for r in range(rows) for c in range(columns)]
+
+
+def grid_axes(reader, step: float) -> tuple[np.ndarray, np.ndarray]:
+    """The scan's places across and down the resampled picture."""
+    return (np.arange(step / 2.0, reader.out_width, step),
+            np.arange(step / 2.0, reader.out_height, step))
+
+
+@dataclass
+class TileGrid:
+    """The grid places inside one tile and the head's probabilities at
+    each: xs[c0:c1] across, ys[r0:r1] down, probs[row, column, output]."""
+    c0: int
+    c1: int
+    r0: int
+    r1: int
+    probs: np.ndarray
+    tile: object                # features.Tile, its picture kept if asked
+
+
+def tile_grid(torch, trunk, detector, reader, rect, xs, ys,
+              keep_rgb: bool = False) -> "TileGrid | None":
+    """The head's probabilities at the places of the grid (xs, ys) inside
+    ``rect`` (x0, y0, x1, y1). None where the tile holds no place, or no
+    data (nothing is there to find)."""
+    x0, y0, x1, y1 = rect
+    c0, c1 = np.searchsorted(xs, x0), np.searchsorted(xs, x1)
+    r0, r1 = np.searchsorted(ys, y0), np.searchsorted(ys, y1)
+    if c1 <= c0 or r1 <= r0:
+        return None
+    size = detector.spec.pixels
+    tile = tile_cells(torch, trunk, reader, x0, y0, x1, y1, size,
+                      keep_rgb=keep_rgb)
+    if tile is None:
+        return None
+    gx, gy = np.meshgrid(xs[c0:c1], ys[r0:r1])
+    outputs = len(detector.classes) + 1
+    probs = detector.probabilities(torch, tile.pooled(
+        size, gx.ravel(), gy.ravel())).reshape(r1 - r0, c1 - c0, outputs)
+    return TileGrid(int(c0), int(c1), int(r0), int(r1), probs, tile)
+
+
 def grid_probabilities(torch, trunk, detector, reader, step=None,
                        should_stop=None, progress=None, core=SCAN_CORE):
     """(xs, ys, probs): places every ``step`` resampled pixels over the
@@ -41,38 +92,21 @@ def grid_probabilities(torch, trunk, detector, reader, step=None,
     probabilities at each, probs[row, column, output]. A tile with no
     data in it is background throughout."""
     step = step or default_step(detector.spec)
-    size = detector.spec.pixels
-    xs = np.arange(step / 2.0, reader.out_width, step)
-    ys = np.arange(step / 2.0, reader.out_height, step)
+    xs, ys = grid_axes(reader, step)
     outputs = len(detector.classes) + 1
     probs = np.zeros((len(ys), len(xs), outputs), np.float32)
     probs[..., 0] = 1.0
-    columns = max(1, int(np.ceil(reader.out_width / core)))
-    rows = max(1, int(np.ceil(reader.out_height / core)))
-    total, done = columns * rows, 0
-    for row in range(rows):
-        for column in range(columns):
-            if should_stop is not None and should_stop():
-                raise Stopped()
-            if progress is not None:
-                progress(done, total)
-            done += 1
-            x0, y0 = column * core, row * core
-            x1 = min(reader.out_width, x0 + core)
-            y1 = min(reader.out_height, y0 + core)
-            c0, c1 = np.searchsorted(xs, x0), np.searchsorted(xs, x1)
-            r0, r1 = np.searchsorted(ys, y0), np.searchsorted(ys, y1)
-            if c1 <= c0 or r1 <= r0:
-                continue
-            tile = tile_cells(torch, trunk, reader, x0, y0, x1, y1, size)
-            if tile is None:
-                continue
-            gx, gy = np.meshgrid(xs[c0:c1], ys[r0:r1])
-            found = tile.pooled(size, gx.ravel(), gy.ravel())
-            probs[r0:r1, c0:c1] = detector.probabilities(
-                torch, found).reshape(r1 - r0, c1 - c0, outputs)
+    rects = tile_rects(reader.out_width, reader.out_height, core)
+    for done, rect in enumerate(rects):
+        if should_stop is not None and should_stop():
+            raise Stopped()
+        if progress is not None:
+            progress(done, len(rects))
+        grid = tile_grid(torch, trunk, detector, reader, rect, xs, ys)
+        if grid is not None:
+            probs[grid.r0:grid.r1, grid.c0:grid.c1] = grid.probs
     if progress is not None:
-        progress(total, total)
+        progress(len(rects), len(rects))
     return xs, ys, probs
 
 

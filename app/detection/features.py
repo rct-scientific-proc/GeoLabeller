@@ -26,6 +26,13 @@ import numpy as np
 
 CELL = 32                       # pixels a side of one cell of the features
 FEATURES = 512
+# ResNet18's ImageNet weights rounded to half precision (and worked in 32
+# bits): the network GeoLabeller Slim ships, rounded the same way, so the
+# two apps describe a place alike and share training sets and detectors
+# (Ryan, 2026-12-09).
+# A change of network changes every image's mark (update.image_mark):
+# a training set cut with another is cut again.
+NETWORK = "resnet18-imagenet-fp16"
 CONTEXT = 128                   # picture round a tile's reach (resampled px)
 # As Model Review's learner (app/model_review/learner.py).
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -44,15 +51,20 @@ def torch_module():
 
 
 def load_trunk(torch):
-    """ResNet18 with ImageNet's weights, without its pooling and last
-    layer, ready to run - one for the process, made on first use.
-    torchvision fetches the weights once (they are cached on disk)."""
+    """ResNet18 with ImageNet's weights rounded to half precision
+    (NETWORK), without its pooling and last layer, ready to run - one for
+    the process, made on first use. torchvision fetches the weights once
+    (they are cached on disk)."""
     global _trunk
     with _trunk_lock:
         if _trunk is None:
             torchvision = importlib.import_module("torchvision")
             net = torchvision.models.resnet18(
                 weights=torchvision.models.ResNet18_Weights.DEFAULT)
+            net.load_state_dict({
+                name: (value.half().float() if value.is_floating_point()
+                       else value)
+                for name, value in net.state_dict().items()})
             trunk = torch.nn.Sequential(*list(net.children())[:-2])
             trunk.eval()
             for parameter in trunk.parameters():

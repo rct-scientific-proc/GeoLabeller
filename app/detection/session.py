@@ -45,10 +45,18 @@ from . import classify, scan, train, update
 from . import trainingset as ts
 from .detections import Notes, record_of
 from .model import Model
-from .snippet import SnippetSpec, scale_of
+from .snippet import SnippetSpec, resampled_size, scale_of
 
 MIN_LABELS = 10                 # a class is taught from this many labels
-MINING_IMAGES = 20              # fully labelled images looked at a round
+# Mining looks at scan tiles of the fully labelled images, taken at random
+# until their area is MINING_AREA resampled pixels - not whole images, so a
+# round costs the same however large they are (Ryan, 2026-12-09: "Looking
+# for mistakes" took too long). Half the CIFAR test set's 20 labelled
+# images: with one detector, the mistakes found grow with the area (64 M
+# px 136-149, 128 M 287-326, all 534), and 128 M kept its average
+# precision on the blind run (0.955, all 0.950) where 64 M lost some
+# (0.941, twice the false places) - research/DETECTION-PLAN.md.
+MINING_AREA = 128_000_000
 MINED_PER_IMAGE = 100           # mistakes kept from one image at most
 MINED_FLOOR = 0.2               # a mistake is at least this sure
 NAMER_PER_CLASS = 500           # labels of a class the second look learns
@@ -479,19 +487,40 @@ def _fit_detector(torch, tset, table, classes, settings, spec, rng,
     return detector, chosen, X
 
 
+def mining_tiles(images, rng, area: float = MINING_AREA) -> list:
+    """(image, rect) pairs: scan tiles (scan.tile_rects) of ``images``
+    (update.ImageFacts) taken at random until their area is ``area``
+    resampled pixels, each image's together, in its own tile order."""
+    every = []
+    for i, f in enumerate(images):
+        width, height = resampled_size(f.width, f.height, f.scale)
+        every += [(i, rect) for rect in scan.tile_rects(width, height)]
+    taken, total = [], 0.0
+    for k in rng.permutation(len(every)):
+        if total >= area:
+            break
+        i, rect = every[int(k)]
+        taken.append((i, rect))
+        total += float(rect[2] - rect[0]) * float(rect[3] - rect[1])
+    order = {pair: n for n, pair in enumerate(every)}
+    taken.sort(key=lambda pair: order[pair])
+    return [(images[i], rect) for i, rect in taken]
+
+
 def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
-         settings: Settings, rng, progress=None, should_stop=None) -> int:
-    """The detector's mistakes on up to MINING_IMAGES fully labelled
-    images (taken at random): the places it is at least MINED_FLOOR sure
-    of, more than KEEP_AWAY of a snippet from every label and from the
-    hard negatives already there, at most MINED_PER_IMAGE of an image,
-    surest first - added to the file as hard negatives, split like the
-    rest. Returns how many."""
+         settings: Settings, rng, progress=None, should_stop=None,
+         area: float = MINING_AREA) -> int:
+    """The detector's mistakes on scan tiles of the fully labelled images
+    (mining_tiles: ``area`` resampled pixels taken at random): the places
+    it is at least MINED_FLOOR sure of, more than KEEP_AWAY of a snippet
+    from every label and from the hard negatives already there, at most
+    MINED_PER_IMAGE of an image, surest first - added to the file as hard
+    negatives, split like the rest. A mistake's snippet and description
+    are cut from the tile that found it, as the scan saw it. Returns how
+    many."""
     progress = progress or (lambda text, done, total: None)
     complete = [f for f in facts.images if f.complete]
-    if len(complete) > MINING_IMAGES:
-        pick = rng.choice(len(complete), MINING_IMAGES, replace=False)
-        complete = [complete[i] for i in sorted(pick)]
+    tiles = mining_tiles(complete, rng, area)
     table = tset.table()
     held: dict = {}
     active = table.active() & np.isin(table.kinds, (ts.MISTAKE, ts.IGNORED))
@@ -499,52 +528,71 @@ def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
         path = table.source_paths[int(table.sources[r])]
         held.setdefault(path, []).append((table.xs[r], table.ys[r]))
     spacing = settings.pixels / 2.0
-    added = 0
-    for i, f in enumerate(complete):
-        if should_stop is not None and should_stop():
-            raise train.Stopped()
-        progress(f"Looking for mistakes on {f.name}", i, len(complete))
+    step = scan.default_step(detector.spec)
+    by_image: dict = {}
+    for f, rect in tiles:
+        by_image.setdefault(id(f), (f, []))[1].append(rect)
+    added, done = 0, 0
+    for f, rects in by_image.values():
+        rows, chips, described = [], [], []
         try:
             with f.source().resampled() as reader:
-                xs, ys, probs = scan.grid_probabilities(
-                    torch, trunk, detector, reader, should_stop=should_stop)
-                found = scan.peaks(xs, ys, probs, MINED_FLOOR, spacing)
-                if not found:
-                    continue
-                px = np.array([p[0] for p in found]) / reader.fx
-                py = np.array([p[1] for p in found]) / reader.fy
+                xs, ys = scan.grid_axes(reader, step)
                 reach = update.keep_away_px(f, settings.pixels)
                 nx, ny = f.near()
-                far = update._far_px(px, py, nx, ny, reach)
-                there = held.get(f.path, [])
-                if there:
-                    far &= update._far_px(px, py, [p[0] for p in there],
-                                          [p[1] for p in there], reach)
-                keep = np.flatnonzero(far)[:MINED_PER_IMAGE]
-                if not len(keep):
-                    continue
-                rows = [ts.NewRow(f.path, float(px[k]), float(py[k]),
-                                  ts.HARD_NEGATIVE, ts.MISTAKE) for k in keep]
-                from .features import read_places
-                chips, described, ok = read_places(
-                    torch, trunk, reader, px[keep] * reader.fx,
-                    py[keep] * reader.fy, settings.pixels,
-                    should_stop=should_stop)
+                there = list(held.get(f.path, []))
+                for rect in rects:
+                    if should_stop is not None and should_stop():
+                        raise train.Stopped()
+                    done += 1
+                    progress(f"Looking for mistakes on {f.name} (square "
+                             f"{done} of {len(tiles)})", done - 1, len(tiles))
+                    if len(rows) >= MINED_PER_IMAGE:
+                        continue
+                    grid = scan.tile_grid(torch, trunk, detector, reader,
+                                          rect, xs, ys, keep_rgb=True)
+                    if grid is None:
+                        continue
+                    found = scan.peaks(xs[grid.c0:grid.c1],
+                                       ys[grid.r0:grid.r1], grid.probs,
+                                       MINED_FLOOR, spacing)
+                    if not found:
+                        continue
+                    rx = np.array([q[0] for q in found])
+                    ry = np.array([q[1] for q in found])
+                    px, py = rx / reader.fx, ry / reader.fy
+                    far = update._far_px(px, py, nx, ny, reach)
+                    if there:
+                        far &= update._far_px(px, py,
+                                              [q[0] for q in there],
+                                              [q[1] for q in there], reach)
+                    keep = np.flatnonzero(far)[:MINED_PER_IMAGE - len(rows)]
+                    if not len(keep):
+                        continue
+                    rows += [ts.NewRow(f.path, float(px[k]), float(py[k]),
+                                       ts.HARD_NEGATIVE, ts.MISTAKE)
+                             for k in keep]
+                    there += [(float(px[k]), float(py[k])) for k in keep]
+                    chips.append(grid.tile.chips(settings.pixels, rx[keep],
+                                                 ry[keep]))
+                    described.append(grid.tile.pooled(settings.pixels,
+                                                      rx[keep], ry[keep]))
         except train.Stopped:
             raise
         except Exception:  # noqa: BLE001 - an unreadable image is passed by
             continue
-        rows = [row for row, good in zip(rows, ok) if good]
         if not rows:
             continue
         current = tset.table()
         splits = ts.assign_splits([r.class_name for r in rows],
                                   [""] * len(rows), ts.split_counts(current),
                                   {}, settings.shares(), rng)
-        for row, s in zip(rows, splits):
-            row.split = int(s)
-        tset.append(rows, chips[ok], described[ok], {f.path: f.mark})
+        for row, s_ in zip(rows, splits):
+            row.split = int(s_)
+        tset.append(rows, np.concatenate(chips), np.concatenate(described),
+                    {f.path: f.mark})
         added += len(rows)
+    progress("Looking for mistakes", len(tiles), len(tiles))
     return added
 
 

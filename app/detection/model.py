@@ -4,18 +4,30 @@ The file holds the two small heads - the detector's and the second
 look's - with the figures they were trained with, their scores on the
 training set's test split, the training set they learnt from, and a
 fingerprint of what that was, so the window can say when the labels have
-changed since. ResNet18 itself is not in it: torchvision keeps
-ImageNet's weights once for every project. Labels > Find Objects > Save
-Weights... writes one anywhere; Load Weights... reads one back.
+changed since. ResNet18 itself is not in it: each app keeps ImageNet's
+weights once for every project. Labels > Find Objects > Save Weights...
+writes one anywhere; Load Weights... reads one back.
 
-Format 2 (2026-12-09, the training set) adds ``scores`` and
-``training_set``; a format 1 file (the held-back check's) still reads.
+Format 3 (2026-12-09, Ryan: the Python app and GeoLabeller Slim share
+their Find Objects files) is HDF5, so both apps read and write it:
 
-Written with torch.save and read with torch.load(weights_only=True):
-nothing in it is code, so a file passed between people cannot run any.
+    attrs   mark "GeoLabeller detector", format 3, creator, network
+            (features.NETWORK), trained_at, metres, pixels, signature,
+            training_set; classes, settings, counts, scores, report and
+            check as JSON text
+    detector/   mean, std (512); layer1_weight (256 x 512), layer1_bias,
+                layer2_weight (outputs x 256), layer2_bias - float32
+    namer/      the same, and attrs classes (JSON), views, net_px - only
+                with a second look
+
+A head is Linear(512, 256), ReLU, Dropout, Linear(256, outputs)
+(train.make_head); its first output is background for the detector.
+Nothing in the file is code. Formats 1 and 2 (torch.save's, in a
+.detector.pt) still read.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +39,11 @@ from .classify import Classifier
 from .snippet import SnippetSpec
 from .train import Detector, make_head
 
-FORMAT = 2
-READS = (1, 2)
+FORMAT = 3
+READS = (1, 2, 3)
+MARK = "GeoLabeller detector"
+_LAYERS = (("layer1_weight", "0.weight"), ("layer1_bias", "0.bias"),
+           ("layer2_weight", "3.weight"), ("layer2_bias", "3.bias"))
 
 
 @dataclass
@@ -52,49 +67,54 @@ class Model:
         return list(self.detector.classes)
 
 
-def _state(torch, module) -> dict:
-    return {key: value.detach().cpu().clone()
-            for key, value in module.state_dict().items()}
+def _write_head(group, head, mean, std) -> None:
+    state = head.state_dict()
+    for name, key in _LAYERS:
+        group.create_dataset(name, data=state[key].detach().cpu().numpy()
+                             .astype(np.float32))
+    group.create_dataset("mean", data=np.asarray(mean, np.float32))
+    group.create_dataset("std", data=np.asarray(std, np.float32))
 
 
-def _array(torch, values) -> "object":
-    return torch.from_numpy(np.asarray(values, np.float32).copy())
+def _json(value) -> str:
+    return json.dumps(_plain(value))
 
 
 def save(torch, model: Model, path) -> None:
-    """Write ``model`` to ``path``, whole or not at all."""
+    """Write ``model`` to ``path`` (format 3), whole or not at all."""
+    import h5py
     detector = model.detector
-    data = {
-        "format": FORMAT,
-        "creator": f"GeoLabeller {app_version()}",
-        "trained_at": model.trained_at or datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"),
-        "metres": float(detector.spec.metres),
-        "pixels": int(detector.spec.pixels),
-        "classes": list(detector.classes),
-        "head": _state(torch, detector.head),
-        "mean": _array(torch, detector.mean),
-        "std": _array(torch, detector.std),
-        "report": _plain(detector.report),
-        "settings": _plain(model.settings),
-        "signature": model.signature,
-        "check": dict(model.check) if model.check else None,
-        "counts": _plain(model.counts),
-        "scores": _plain(model.scores),
-        "training_set": str(model.training_set or ""),
-    }
-    if model.namer is not None:
-        namer = model.namer
-        data["namer"] = {"classes": list(namer.classes),
-                         "head": _state(torch, namer.head),
-                         "mean": _array(torch, namer.mean),
-                         "std": _array(torch, namer.std),
-                         "views": int(namer.views),
-                         "net_px": int(namer.net_px)}
     path = Path(path)
     temp = path.with_name(path.name + ".tmp")
     try:
-        torch.save(data, temp)
+        with h5py.File(temp, "w") as f:
+            from .features import NETWORK
+            attrs = f.attrs
+            attrs["mark"] = MARK
+            attrs["format"] = FORMAT
+            attrs["creator"] = f"GeoLabeller {app_version()}"
+            attrs["network"] = NETWORK
+            attrs["trained_at"] = model.trained_at or datetime.now(
+                timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            attrs["metres"] = float(detector.spec.metres)
+            attrs["pixels"] = int(detector.spec.pixels)
+            attrs["signature"] = str(model.signature or "")
+            attrs["training_set"] = str(model.training_set or "")
+            attrs["classes"] = _json(list(detector.classes))
+            attrs["settings"] = _json(model.settings or {})
+            attrs["counts"] = _json(model.counts or {})
+            attrs["scores"] = _json(model.scores)
+            attrs["report"] = _json(detector.report or {})
+            attrs["check"] = _json(dict(model.check) if model.check else None)
+            _write_head(f.create_group("detector"), detector.head,
+                        detector.mean, detector.std)
+            if model.namer is not None:
+                namer = model.namer
+                group = f.create_group("namer")
+                group.attrs["classes"] = _json(list(namer.classes))
+                group.attrs["views"] = int(namer.views)
+                group.attrs["net_px"] = int(namer.net_px)
+                _write_head(group, namer.head, namer.mean, namer.std)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
@@ -123,9 +143,79 @@ def _head(torch, state: dict, outputs: int):
     return head
 
 
+def _read_head(torch, group, outputs: int):
+    """(head, mean, std) from a format 3 group."""
+    state = {key: torch.from_numpy(np.asarray(group[name], np.float32))
+             for name, key in _LAYERS}
+    if int(state["3.weight"].shape[0]) != outputs:
+        raise ValueError(f"{group.name}: {state['3.weight'].shape[0]} "
+                         f"outputs for {outputs} classes")
+    return (_head(torch, state, outputs),
+            np.asarray(group["mean"], np.float32),
+            np.asarray(group["std"], np.float32))
+
+
+def _text(value) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _load_h5(torch, path) -> Model:
+    import h5py
+    with h5py.File(path, "r") as f:
+        attrs = f.attrs
+        if _text(attrs.get("mark", "")) != MARK:
+            raise ValueError("not a detector file")
+        if int(attrs.get("format", 0)) not in READS:
+            raise ValueError("not a detector file this version can read")
+        try:
+            classes = [str(name) for name in json.loads(
+                _text(attrs["classes"]))]
+            spec = SnippetSpec(float(attrs["metres"]), int(attrs["pixels"]))
+            head, mean, std = _read_head(torch, f["detector"],
+                                         len(classes) + 1)
+            detector = Detector(spec, classes, mean, std, head,
+                                dict(json.loads(_text(attrs["report"]))
+                                     or {}))
+            namer = None
+            if "namer" in f:
+                group = f["namer"]
+                namer_classes = [str(name) for name in json.loads(
+                    _text(group.attrs["classes"]))]
+                n_head, n_mean, n_std = _read_head(torch, group,
+                                                   len(namer_classes))
+                namer = Classifier(namer_classes, n_head, n_mean, n_std,
+                                   int(group.attrs["views"]),
+                                   int(group.attrs["net_px"]))
+            scores = json.loads(_text(attrs["scores"]))
+            check = json.loads(_text(attrs["check"]))
+            return Model(detector, namer,
+                         dict(json.loads(_text(attrs["settings"])) or {}),
+                         _text(attrs["signature"]), check,
+                         dict(json.loads(_text(attrs["counts"])) or {}),
+                         _text(attrs["trained_at"]),
+                         scores if isinstance(scores, dict) else None,
+                         _text(attrs["training_set"]))
+        except (KeyError, TypeError, ValueError, RuntimeError,
+                AttributeError) as exc:
+            raise ValueError(f"a damaged detector file "
+                             f"({type(exc).__name__}: {exc})") from exc
+
+
 def load(torch, path) -> Model:
-    """The detector in the file at ``path``. Raises OSError when it
-    cannot be read, ValueError when it is not one this version can use."""
+    """The detector in the file at ``path``: format 3 (HDF5), or 1 and 2
+    (torch.save's). Raises OSError when it cannot be read, ValueError
+    when it is not one this version can use."""
+    import h5py
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"no file {path}")
+    if h5py.is_hdf5(str(path)):
+        return _load_h5(torch, path)
+    return _load_pt(torch, path)
+
+
+def _load_pt(torch, path) -> Model:
+    """Formats 1 and 2: torch.save's, read with weights_only (no code)."""
     try:
         data = torch.load(Path(path), map_location="cpu", weights_only=True)
     except (OSError, EOFError):
@@ -133,7 +223,7 @@ def load(torch, path) -> Model:
     except Exception as exc:  # noqa: BLE001 - unpickling's many errors
         raise ValueError(f"not a detector file ({type(exc).__name__}: "
                          f"{exc})") from exc
-    if not isinstance(data, dict) or data.get("format") not in READS:
+    if not isinstance(data, dict) or data.get("format") not in (1, 2):
         raise ValueError("not a detector file this version can read")
     try:
         classes = [str(name) for name in data["classes"]]

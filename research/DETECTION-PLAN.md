@@ -35,6 +35,16 @@ removed in 2.11.3.
 7. Tested on real pictures with real classes: CIFAR-10's animals set into
    GeoTIFFs (test_project/detection, made by
    test_project/scripts/make_detection.py).
+8. The two apps share their files (asked before the port, answered "Share
+   them"). The detector is one HDF5 file both read and write
+   (`<project>.detector.h5`, format 3). The trunk is ResNet18's ImageNet
+   weights rounded to half precision, as GeoLabeller Slim ships them, so
+   either app can add to a training set the other cut. Files kept before
+   (`.detector.pt`, formats 1 and 2) still load in this app.
+9. Mining is made faster in both apps ("Faster in both"): it scans a fixed
+   area of ground, in squares drawn at random across the labelled images,
+   instead of 20 whole images. Progress moves square by square, and the
+   mistakes come from the scan's own squares.
 
 ## How it works (app/detection, Qt-free)
 
@@ -43,11 +53,11 @@ removed in 2.11.3.
 | The square | `snippet.py` | Metres per pixel from the image's recorded ground size. The image is resampled so that the square is `pixels` across, a rectangle at a time (averaged when shrinking, bicubic when enlarging, from full resolution, mirrored past the edges), drawn as the app draws it (Display Settings: bands, stretch, gamma). A rectangle read alone equals the same rectangle of the whole resampled image. |
 | Descriptions | `features.py` | ResNet18 without its pooling and last layer runs over a tile of the resampled image, with a margin of half a snippet plus 128 px round it. That gives 512 numbers per 32 px cell. A snippet anywhere is the average of the cells it covers, weighted by how much of each it covers. An all-black tile (no data) is background without running the network. |
 | Training set | `trainingset.py`, `update.py` | An HDF5 file in MIC's format (Ryan, 2026-12-09), beside the project for each square and snippet size (`<project>.training-24m-100px.h5`) unless another is chosen. A row is a snippet at the square's size in metres, resampled to the snippet size, with its class (hard negatives `hard_negative`, last), its split (0 train, 1 validate, 2 test), `removed`, and its description as the scan computes one (the cells round the place, with their context, pooled). Rows are: every label's; ground more than half a snippet from every label on fully labelled images (background), up to `ratio` x the labels, cut in 512 px squares and shared out by area; ignored proposals; the detector's own mistakes (mining). An update compares the file with the project: a label moved, re-classed or deleted marks its row removed and gets a new one; a change of Display Settings or ground size cuts the image's rows again. New rows are split at random, every class near the shares (70 / 15 / 15), a linked object's views together. The row count is written last, so an update cut short leaves the file as it was. |
-| Training | `train.py`, `session.py` | The rows of the classes taught, and at most `ratio` hard negatives a label in each split (the ignored places first, then mistakes up to half, then background). The head (512 -> 256 -> classes + background) learns on the train split with the focal loss (gamma 2; background alpha 0.25; each class weighted by its effective number, Cui et al. 2019), in batches of `batch`, epoch by epoch; the epoch with the best validation loss is kept, stopping after 10 without a better one. Then `mining` rounds: up to 20 fully labelled images are scanned and the places it is at least 0.2 sure of away from every label (at most 100 an image) go into the file as mistakes, and it learns again. Scored on the test split. Each feature is divided by its spread, never less than a tenth of the typical one. |
+| Training | `train.py`, `session.py` | The rows of the classes taught, and at most `ratio` hard negatives a label in each split (the ignored places first, then mistakes up to half, then background). The head (512 -> 256 -> classes + background) learns on the train split with the focal loss (gamma 2; background alpha 0.25; each class weighted by its effective number, Cui et al. 2019), in batches of `batch`, epoch by epoch; the epoch with the best validation loss is kept, stopping after 10 without a better one. Then `mining` rounds: 128 million resampled pixels of the fully labelled images are scanned, in squares drawn at random, and the places it is at least 0.2 sure of away from every label, every hard negative already held and each other (at most 100 an image) go into the file as mistakes, and it learns again. Scored on the test split. Each feature is divided by its spread, never less than a tenth of the typical one. |
 | Scan | `scan.py` | 2048 px tiles. Places a sixth of a snippet apart. Something-is-here = 1 - P(background). It keeps local peaks above the threshold, no two within half a snippet, each placed at the weighted centre of its 3 x 3. Small tiles give exactly what one big tile gives. |
 | Second look | `classify.py` | Names each proposal's class again from its own snippet, cut exactly and enlarged (224 px). The whole of ResNet18 runs on it, over 1, 2 or 8 views, and a head trained with the focal loss on the labels' snippets (500 a class at most, their eight views cached in the training set) reads the result. |
 | Scoring | `evaluate.py` | A proposal finds an object within its radius, surest first. It reports average precision, recall and precision at thresholds, false alarms per image (and how many of them were on decoys), and whether the class was right. |
-| The detector | `model.py` | Both heads, their spreads, the settings, the test split's scores, the training set it learnt from and a fingerprint of the labels, in one file (`torch.save`, read with `weights_only`); format 2, format 1 still read. Save / Load Weights write and read one anywhere. |
+| The detector | `model.py` | Both heads, their spreads, the settings, the test split's scores, the training set it learnt from and a fingerprint of the labels, in one HDF5 file GeoLabeller Slim reads and writes too (format 3: the heads' layers as float32 datasets, the rest as attributes and JSON text); the `torch.save` files of formats 1 and 2 still read. Save / Load Weights write and read one anywhere. |
 | The proposals | `detections.py` | The file beside the project, in Model Review's format, written by the keep rule (in the app section). Also reads which labels came from proposals and where Ignore was said. |
 | The jobs | `session.py` | What the project gives to look at, which rows of the training set a training takes, the mining of mistakes, the test split's scores, and the training, update and scanning jobs the window runs on its thread. |
 | The window | `window.py` | Labels > Find Objects... (the app section). |
@@ -243,6 +253,28 @@ nothing):
   or the old cross-entropy alike, and 58-61% with 8 (the old trainer
   61-66%). Keep 8 for overhead imagery, where objects lie at any angle.
 
+Then the shared files and mining by area (decisions 8 and 9). The trunk
+became the half-precision one, so every image's mark changed and the
+training set was cut again from nothing (6,606 rows as before). The same
+check, one mining round, at three areas:
+
+| Mining area | Mistakes | AP | Recall | Precision | False/image | Class right |
+|---|---|---|---|---|---|---|
+| Whole images (110 squares, about 260 M px) | 524 | 0.950 | 94.7% | 85.8% | 4.70 | 64% |
+| **128 M px** (the default) | 222 | **0.955** | 96.7% | 82.4% | 6.20 | 64% |
+| 64 M px | 116 | 0.941 | 98.0% | 73.7% | 10.5 | 64% |
+
+- Each run cuts its own background and splits (the update draws at
+  random), so the detectors differ a little. Mining copies of one set
+  with one detector separates the area from that: 534 mistakes from the
+  whole images in 293 s, 287-326 from 128 M px in 73-112 s, 136-149 from
+  64 M px in 49-57 s (two seeds each; the machine was building beside
+  it, so the times are high but comparable). Mistakes grow with the area.
+- 128 M keeps the whole images' average precision at half their scan on
+  this set, and a round costs the same on 20,000 px imagery, where 20
+  whole images would be billions of pixels. Mistakes found stay in the
+  file, so each training adds more.
+
 ### Recommended defaults (from this set)
 
 - **Square:** about 1.5 x the largest object's length. **Snippet:**
@@ -307,8 +339,9 @@ Decisions I made building it. Each is easy to change.
    stays bounded on a 20,000 px image. The snippet in the file is cut
    from the square read for its description.
 5. **The trained detector is kept beside the project**
-   (`<project>.detector.pt`) and reloaded with the window. The window
-   says when the labels have changed since it was trained.
+   (`<project>.detector.h5`; a `.detector.pt` kept before is read when
+   there is no .h5) and reloaded with the window. The window says when
+   the labels have changed since it was trained.
 6. **Proposals go into a file beside the project**
    (`<project>.detections.json`, Model Review's format). A run keeps
    every verdict already given, and everything on images it did not
@@ -327,15 +360,15 @@ Decisions I made building it. Each is easy to change.
 - Run it on real imagery with real labels: CIFAR is the only real test
   so far.
 - Scan speed: about 7 s for a 1600 x 1600 image resampled to 2500 px.
-  Larger tiles cut the overlap where memory allows. Mining scans up to
-  20 fully labelled images a round, so it costs as much as a run on 20.
+  Larger tiles cut the overlap where memory allows. Mining scans 128 M
+  resampled pixels a round, about 10 of these images.
 - The training set's size on disk: a background row is a 100 px
   snippet and its description (1 KB); at 20 x the labels a project of
   10,000 labels holds 200,000 rows. Not built: a "Split Again", and a
   way to drop the removed rows from the file (dropping rows renumbers
   them, and the second look's table points at rows by number).
 - At release: a How-To chapter, and the release notes.
-- Slim, after Ryan has tried the Python version: export the trunk with
-  dynamic height and width (models/make_resnet18_features.py exports
-  64 x 64 chips only). The heads are trained in C++ as learn/head.cpp
-  does, and the Python results serve as the test reference.
+- The port to GeoLabeller Slim, under way since 2026-12-09 (Ryan: "it is
+  ready to port to C++ with the onnx runtime"). It runs the same
+  half-precision trunk, reads and writes the same training sets and
+  detector files, and takes this app's results as its test reference.

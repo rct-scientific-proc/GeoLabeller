@@ -107,9 +107,11 @@ class ImageFacts:
 
 def image_mark(image, scale, display) -> str:
     """A fingerprint of how an image's snippets come out: its Display
-    Settings and its ground size. A row cut under another mark is cut
-    again."""
-    payload = json.dumps({"display": display.to_dict() if display else None,
+    Settings, its ground size and the network that describes them. A row
+    cut under another mark is cut again."""
+    from .features import NETWORK
+    payload = json.dumps({"network": NETWORK,
+                          "display": display.to_dict() if display else None,
                           "scale": [round(float(s), 9) for s in scale],
                           "size": [int(image.original_width),
                                    int(image.original_height)]},

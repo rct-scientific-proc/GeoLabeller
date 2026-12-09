@@ -29,6 +29,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from . import features as _features
+
 FORMAT = 1
 MARK = "geolabeller_training"               # the attribute that says it is one
 HARD_NEGATIVE = "hard_negative"             # MIC's class, always last
@@ -39,7 +41,6 @@ TRAIN, VALIDATE, TEST = 0, 1, 2
 SPLIT_NAMES = ("train", "validate", "test")
 FEATURES = 512
 VIEWS = 8                                   # the second look's, all kept
-TRUNK = "resnet18-imagenet"
 META_CHUNK = 4096
 FEATURE_CHUNK = 256
 
@@ -186,7 +187,7 @@ class TrainingSet:
         f.attrs["pixels"] = int(pixels)
         f.attrs["height"] = f.attrs["width"] = int(pixels)
         f.attrs["channels"] = 3
-        f.attrs["trunk"] = TRUNK
+        f.attrs["trunk"] = _features.NETWORK
         f.attrs["rows"] = 0
         f.attrs["looks"] = 0
         f.attrs["sources_count"] = 0
@@ -357,6 +358,9 @@ class TrainingSet:
         f["images"][n:] = np.asarray(images, np.uint8)
         f["features"].resize(n + k, axis=0)
         f["features"][n:] = np.asarray(features, np.float16)
+        # An image's rows are cut again when the network changes
+        # (update.image_mark), so this names the one the rows came from.
+        f.attrs["trunk"] = _features.NETWORK
         f.attrs["rows"] = n + k             # last: the rows are in
         f.flush()
         return range(n, n + k)

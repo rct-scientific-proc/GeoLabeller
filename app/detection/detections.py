@@ -3,7 +3,10 @@ file remembers.
 
     project.geolabel -> project.detections.json   the proposals, in Model
                                                   Review's format
-                     -> project.detector.pt       the trained detector
+                     -> project.detector.h5       the trained detector
+                                                  (model.py; a .detector.pt
+                                                  before 2026-12-09 still
+                                                  reads)
 
 The proposals file is also the memory of what a person said of them:
 Model Review writes each verdict into it as a note on the proposal's
@@ -34,7 +37,8 @@ from ..model_review.outcomes import _named_among, keep_earlier, read_records
 from ..version import app_version
 
 PROPOSALS_SUFFIX = ".detections.json"
-DETECTOR_SUFFIX = ".detector.pt"
+DETECTOR_SUFFIX = ".detector.h5"
+OLD_DETECTOR_SUFFIX = ".detector.pt"     # formats 1 and 2 (torch.save's)
 
 
 def proposals_path(project_path) -> Path:
@@ -43,8 +47,19 @@ def proposals_path(project_path) -> Path:
 
 
 def detector_path(project_path) -> Path:
+    """Where a training keeps the detector."""
     path = Path(project_path)
     return path.with_name(path.stem + DETECTOR_SUFFIX)
+
+
+def kept_detector(project_path) -> "Path | None":
+    """The detector beside the project to read: detector_path's, else
+    one kept before format 3 (.detector.pt), else None."""
+    path = detector_path(project_path)
+    if path.exists():
+        return path
+    old = path.with_name(Path(project_path).stem + OLD_DETECTOR_SUFFIX)
+    return old if old.exists() else None
 
 
 def record_of(proposal, source, square_px: float) -> dict:
