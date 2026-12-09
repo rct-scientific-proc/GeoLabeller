@@ -256,10 +256,6 @@ SHORTCUT_SECTIONS = [
                   "background (source runs with PyTorch)"),
         ("In the Selected Group", "Look at its images nobody has labelled; "
                                   "the proposals open in Model Review"),
-        ("Right-click a label > Find Objects on Images Here",
-         "Look at the other images covering its place"),
-        ("While cycling", "Look at each image the cycle shows; its "
-                          "proposals are dashed rings, not labels"),
         ("Ignore (Model Review)", "Learnt as background the next time it "
                                   "trains"),
     ]),

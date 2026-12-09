@@ -16,6 +16,14 @@ removed in 2.11.3.
    - **during cycling:** each new image as Cycle mode shows it;
    - **the whole selected group:** proposals for every image, corrected
      in Model Review.
+
+   Later that day, having tried it, Ryan kept only the group run: "I
+   think the 'run on non labelled images in group' is the best way
+   forward. During cycle mode it really slows down processing and
+   labelling. Lets remove both of the other ways to run the detector in
+   place of the group run." The near-object run (a label's right-click)
+   and the look while cycling (with its dashed rings on the map) are
+   gone; the port to Slim has the group run only.
 3. An image with any label on it has every object on it labelled.
 4. The snippet is a square of ground: the user gives its side in metres.
    It is read from the GeoTIFF's original pixels and resampled to a fixed
@@ -304,17 +312,11 @@ Decisions I made building it. Each is easy to change.
 6. **Proposals go into a file beside the project**
    (`<project>.detections.json`, Model Review's format). A run keeps
    every verdict already given, and everything on images it did not
-   look at (Find Candidates' rule, restored from 2.11.2). A group run
-   or a near-object run opens the file in Model Review.
-7. **Which images are scanned:** only images with no labels that are
-   not hard-negative sources.
-   - **Group:** the selected group's images.
-   - **Near this object:** the images covering a label's place (label
-     right-click > Find Objects on Images Here).
-   - **While cycling:** each image the cycle shows, and the next one
-     read ahead. Its proposals are drawn on the map as dashed rings
-     with class and score; they are not labels. They also go into the
-     file for Model Review.
+   look at (Find Candidates' rule, restored from 2.11.2). A run opens
+   the file in Model Review.
+7. **Which images are scanned:** the selected group's images (its
+   sub-groups' too) that are not fully labelled and not hard-negative
+   sources. The only way to run it (decision 2).
 
 ## Next
 

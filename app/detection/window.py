@@ -11,16 +11,17 @@ hard negatives a label, the batch size, the epochs at most and the
 mining rounds; Train, and Save / Load Weights. The trained detector is
 kept beside the project and read back when the window opens, and the
 window says when the labels have changed since it was trained, and how
-it scored on the test split. **Finding objects**: the threshold,
-and the three ways to run it (Ryan, 2026-12-09) - the selected group,
-the images near a picked object (a label's right-click), and each image
-a cycle shows. Proposals go into the file beside the project, which
+it scored on the test split. **Finding objects**: the threshold, and
+one way to run it - over the selected group's images nobody has
+labelled. (A run near a picked object and a look at each image a cycle
+shows were taken out the same day, Ryan: looking while cycling slowed
+the labelling.) Proposals go into the file beside the project, which
 Model Review opens; nothing goes into the project until a person
 accepts it there.
 
 The work runs on a thread of its own with progress and Stop; the main
 window supplies the project, its path and the selected group's images,
-opens Model Review, and draws a cycle's proposals on the map.
+and opens Model Review.
 """
 from __future__ import annotations
 
@@ -36,7 +37,6 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
                              QWidget)
 
 from ..model_review.ledger import DEFAULT_TOLERANCE_PX
-from ..model_review.outcomes import _named_among, read_records
 from ..settings_scope import settings as app_settings
 from . import detections, session, trainingset, update
 from .snippet import metres_per_pixel
@@ -45,8 +45,9 @@ from .train import PATIENCE, Stopped
 _SETTINGS_KEY = "detection/settings"
 _SETS_KEY = "detection/training_sets"      # project path -> chosen file
 CLOSE_WAIT_MS = 5000            # closing waits this long for the work
-TRAIN, SCAN, LOAD, CYCLE, UPDATE, WEIGHTS = ("train", "scan", "load",
-                                             "cycle", "update", "weights")
+FIT_STEP = 8                    # the least the window grows by at a time
+TRAIN, SCAN, LOAD, UPDATE, WEIGHTS = ("train", "scan", "load", "update",
+                                      "weights")
 VIEW_CHOICES = ((8, "8 - any angle (overhead imagery)"),
                 (2, "2 - upright, and mirrored"),
                 (1, "1 - as it is"))
@@ -104,8 +105,6 @@ class FindObjectsWindow(QWidget):
     selected group's images (ImageData)."""
 
     open_review = pyqtSignal(str)                  # the proposals file
-    proposals_shown = pyqtSignal(str, list)        # image path, records
-    cycling_changed = pyqtSignal(bool)
     closed = pyqtSignal()
 
     def __init__(self, project_getter, path_getter, group_images,
@@ -121,15 +120,9 @@ class FindObjectsWindow(QWidget):
         self._closing = False
         self._model = None              # model.Model
         self._model_for = None          # the project path it was read for
-        self._file_records: dict = {}   # image path -> records in the file
-        self._cycle_queue: list = []    # image paths, the next first
-        self._cycle_scanned: set = set()  # (path, trained_at) looked at
         self._torch_reason = None       # why training cannot run, or None
         self._torch_known = False
         self._probing = False
-        self._pending = None            # (kind, job, done) after a cycle's
-        self._after_load = None         # (image, label): a right-click
-                                        # waiting for the detector's read
         self._build()
         self._restore()
         self._probe = QTimer(self)
@@ -172,6 +165,7 @@ class FindObjectsWindow(QWidget):
         form.addRow("Square", square)
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
+        self.hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         form.addRow("", self.hint)
         for spin in (self.metres, self.pixels):
             spin.valueChanged.connect(lambda _v: self._on_square())
@@ -226,6 +220,7 @@ class FindObjectsWindow(QWidget):
         form.addRow("Training set", set_row)
         self.set_label = QLabel("")
         self.set_label.setWordWrap(True)
+        self.set_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.set_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("", self.set_label)
 
@@ -319,6 +314,7 @@ class FindObjectsWindow(QWidget):
         form.addRow("", train_row)
         self.model_label = QLabel("Not trained yet.")
         self.model_label.setWordWrap(True)
+        self.model_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.model_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("", self.model_label)
         layout.addWidget(box)
@@ -352,28 +348,6 @@ class FindObjectsWindow(QWidget):
         buttons.addWidget(self.review_button)
         buttons.addStretch(1)
         rform.addRow("", buttons)
-        near = QHBoxLayout()
-        self.distance = QDoubleSpinBox()
-        self.distance.setRange(0.0, 1000000.0)
-        self.distance.setDecimals(0)
-        self.distance.setSuffix(" m")
-        self.distance.setSpecialValueText("covering it")
-        self.distance.setToolTip(
-            "Near an object: the images covering its place, or within this\n"
-            "distance of it. Right-click a label on the map > Find Objects on\n"
-            "Images Here.")
-        near.addWidget(QLabel("Near an object: images"))
-        near.addWidget(self.distance)
-        near.addStretch(1)
-        rform.addRow("", near)
-        self.cycling = QCheckBox(
-            "While cycling: look at each image the cycle shows")
-        self.cycling.setToolTip(
-            "Each image a cycle steps onto (and the next, read ahead) is\n"
-            "looked at, and its proposals drawn on the map as dashed rings.\n"
-            "They are not labels: label what you agree with as usual.")
-        self.cycling.toggled.connect(self._on_cycling)
-        rform.addRow("", self.cycling)
         layout.addWidget(run)
         # Spare height below, not spread between the rows above.
         layout.addStretch(1)
@@ -589,7 +563,6 @@ class FindObjectsWindow(QWidget):
             if path is not None and \
                     detections.detector_path(path).exists():
                 self._load_model(detections.detector_path(path))
-        self._read_file_records()
         self._show_set()
         self._show_model()
         self._enable()
@@ -653,28 +626,6 @@ class FindObjectsWindow(QWidget):
 
     def _forget_model(self):
         self._model = None
-        self._cycle_scanned.clear()
-        self._file_records = {}
-
-    def _read_file_records(self):
-        """The proposals the file holds, by image: what a cycle shows of
-        an image before (or without) looking at it again."""
-        path = self._project_path()
-        self._file_records = {}
-        if path is None:
-            return
-        try:
-            records, _notes = read_records(detections.proposals_path(path))
-        except OSError:
-            return
-        named = _named_among([image.path
-                              for image in self._project().images.values()])
-        for record in records:
-            if isinstance(record, dict) and isinstance(record.get("image"),
-                                                       str):
-                image = named(record["image"])
-                if image is not None:
-                    self._file_records.setdefault(image, []).append(record)
 
     def _show_model(self):
         model = self._model
@@ -729,9 +680,6 @@ class FindObjectsWindow(QWidget):
         self._torch_known = True
         self.torch_label.setText(text)
         self._enable()
-        if device is None and self._after_load is not None:
-            self._after_load = None
-            self.status.setText(text)
         # A detector beside the project waits for PyTorch to be read.
         path = self._project_path()
         if (device is not None and self._model is None and path is not None
@@ -740,7 +688,7 @@ class FindObjectsWindow(QWidget):
             self._load_model(detections.detector_path(path))
 
     def _enable(self):
-        busy = self._worker is not None and self._job_kind != CYCLE
+        busy = self._worker is not None
         ready = (self._torch_known and self._torch_reason is None
                  and self._project_path() is not None)
         trained = self._model is not None
@@ -757,7 +705,6 @@ class FindObjectsWindow(QWidget):
         self.review_button.setEnabled(
             self._project_path() is not None and detections.proposals_path(
                 self._project_path()).exists())
-        self.cycling.setEnabled(ready and trained)
         for widget in (self.metres, self.pixels, self.classes,
                        self.second_look, self.train_share,
                        self.validate_share, self.ratio, self.batch,
@@ -773,13 +720,6 @@ class FindObjectsWindow(QWidget):
 
     def _start(self, kind: str, job, done):
         if self._worker is not None:
-            if self._job_kind == CYCLE and kind != CYCLE:
-                # A cycle's look in the background gives way: stopped,
-                # and this starts when it has (its image is looked at
-                # again the next time the cycle shows it).
-                self._pending = (kind, job, done)
-                self._worker.stop()
-                return True
             return False
         worker = Worker(job, self)
         worker.progress.connect(self._on_progress)
@@ -787,16 +727,12 @@ class FindObjectsWindow(QWidget):
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_finished)
         self._worker, self._job_kind = worker, kind
-        if kind != CYCLE:
-            self.progress.setRange(0, 0)
+        self.progress.setRange(0, 0)
         self._enable()
         worker.start()
         return True
 
     def _on_progress(self, text, done, total):
-        if self._job_kind == CYCLE:
-            self.status.setText(f"While cycling: {text}")
-            return
         self.status.setText(text)
         if total > 0:
             self.progress.setRange(0, total)
@@ -807,8 +743,7 @@ class FindObjectsWindow(QWidget):
         if self._closing:
             return
         what = {TRAIN: "Training", SCAN: "The run", LOAD: "Reading the "
-                "detector", CYCLE: "Looking at the cycle's image",
-                UPDATE: "Updating the training set",
+                "detector", UPDATE: "Updating the training set",
                 WEIGHTS: "Loading the weights"}.get(self._job_kind, "")
         self.status.setText(f"{what}: {text}" if what else text)
 
@@ -821,30 +756,14 @@ class FindObjectsWindow(QWidget):
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         if self._closing:
-            self._pending = None
             return
         if kind in (TRAIN, UPDATE):
             self._show_set()        # a stopped update keeps what it read
-        pending, self._pending = self._pending, None
-        if pending is not None:
-            self._start(*pending)
-            return
-        after, self._after_load = self._after_load, None
-        if after is not None and kind == LOAD:
-            self._enable()
-            if self._model is not None:
-                self.run_near(*after)
-            return
         self._enable()
-        if kind not in (LOAD, WEIGHTS):
-            self._next_cycle_image()
 
     def stop(self):
         if self._worker is not None:
             self._worker.stop()
-            self._pending = None
-            self._after_load = None
-            self._cycle_queue.clear()
             self.status.setText("Stopping...")
 
     def can_learn(self) -> bool:
@@ -930,7 +849,6 @@ class FindObjectsWindow(QWidget):
                     + ".")
             self._model = result.model
             self._model_for = path
-            self._cycle_scanned.clear()
             self._show_set()
             self._show_model()
         extra = (f"; {facts.no_ground} without georeferencing left out"
@@ -1009,7 +927,6 @@ class FindObjectsWindow(QWidget):
                 return
             self._model = model
             self._model_for = path
-            self._cycle_scanned.clear()
             # Training goes on from the square it was trained for.
             self.metres.setValue(model.spec.metres)
             self.pixels.setValue(model.spec.pixels)
@@ -1021,8 +938,10 @@ class FindObjectsWindow(QWidget):
         self.status.setText(f"Reading {Path(picked).name}...")
         self._start(WEIGHTS, _load_job(picked), done)
 
-    def _scan(self, images, what: str, open_after: bool = True):
-        """Look at those of ``images`` a run looks at; write the file."""
+    def _scan(self, images, what: str):
+        """Look at those of ``images`` a run looks at (not fully
+        labelled, not hard negative sources); write the file, then open it
+        in Model Review."""
         path = self._project_path()
         if path is None or self._model is None:
             return
@@ -1047,9 +966,6 @@ class FindObjectsWindow(QWidget):
             written = self._write(path, result, threshold)
             if written is None:
                 return
-            # A cycle showing these images need not look at them again.
-            self._cycle_scanned.update((image, model.trained_at)
-                                       for image in result.covered)
             text = f"{result.summary()} ({result.seconds:.0f} s)"
             if written.kept or written.elsewhere:
                 text += (f"; the file keeps {written.kept} answered before "
@@ -1058,7 +974,7 @@ class FindObjectsWindow(QWidget):
                 text += f"; {no_ground} without georeferencing left out"
             self.status.setText(text + ".")
             self._enable()
-            if open_after and written.chips:
+            if written.chips:
                 self.open_review.emit(str(detections.proposals_path(path)))
         self.status.setText(f"Looking at {len(sources)} image"
                             f"{'' if len(sources) == 1 else 's'} {what}...")
@@ -1081,7 +997,6 @@ class FindObjectsWindow(QWidget):
         except OSError as exc:
             self.status.setText(f"Could not write {target.name}: {exc}")
             return None
-        self._read_file_records()
         return written
 
     def run_group(self):
@@ -1091,105 +1006,10 @@ class FindObjectsWindow(QWidget):
             return
         self._scan(images, "in the selected group")
 
-    def run_near(self, image, label):
-        """The images covering ``label``'s place (on ``image``), or
-        within the distance set of it."""
-        if self._model is None:
-            path = self._project_path()
-            if (path is not None and detections.detector_path(path).exists()
-                    and (self._job_kind == LOAD or not self._torch_known)):
-                # The window has just opened: the detector beside the
-                # project is being read, or waits for PyTorch to be.
-                self._after_load = (image, label)
-                self.status.setText("Reading the detector, then looking "
-                                    "near the object...")
-                return
-            self.status.setText("Train the detector first, then right-click "
-                                "the object again.")
-            return
-        if self._worker is not None and self._job_kind != CYCLE:
-            self.status.setText("Busy: Stop what is running first.")
-            return
-        ground = image.pixel_to_latlon(label.pixel_x, label.pixel_y)
-        if ground is None:
-            self.status.setText("That label's image has no georeferencing: "
-                                "nothing is near it on the ground.")
-            return
-        near = images_near(self._project(), ground[0], ground[1],
-                           self.distance.value(), exclude=image.path)
-        if not near:
-            self.status.setText("No other image covers that place.")
-            return
-        self._scan(near, "near the object")
-
     def open_in_review(self):
         path = self._project_path()
         if path is not None and detections.proposals_path(path).exists():
             self.open_review.emit(str(detections.proposals_path(path)))
-
-    # -- while cycling ------------------------------------------------------------
-
-    def cycling_on(self) -> bool:
-        return self.cycling.isChecked() and self.cycling.isEnabled()
-
-    def _on_cycling(self, on: bool):
-        if not on:
-            self._cycle_queue.clear()
-        self.cycling_changed.emit(bool(on))
-
-    def image_shown(self, path: str, ahead: "str | None" = None):
-        """A cycle stepped onto ``path`` (the next is ``ahead``): show
-        what the file holds for it, and look at it (then at the next)
-        unless that was done with this detector."""
-        if not self.cycling_on() or self._closing:
-            return
-        self.proposals_shown.emit(path, list(self._file_records.get(path, [])))
-        self._cycle_queue = [p for p in (path, ahead) if p]
-        self._next_cycle_image()
-
-    def _next_cycle_image(self):
-        if self._worker is not None or not self.cycling_on() \
-                or self._model is None:
-            return
-        project = self._project()
-        while self._cycle_queue:
-            path = self._cycle_queue.pop(0)
-            key = (path, self._model.trained_at)
-            image = project.images.get(path)
-            if key in self._cycle_scanned or image is None:
-                continue
-            sources, _no_ground = session.scan_sources(
-                [image], self._model.spec, self._notes())
-            self._cycle_scanned.add(key)
-            if not sources:
-                continue
-            self._scan_cycle_image(path, sources)
-            return
-
-    def _scan_cycle_image(self, path, sources):
-        project_path = self._project_path()
-        model, threshold = self._model, self.threshold.value()
-
-        def job(progress, should_stop):
-            return session.scan_job(sources, model, threshold, progress,
-                                    should_stop)
-
-        def done(result):
-            if self._closing or self._project_path() != project_path:
-                return
-            if result.stopped or not result.covered:
-                self._cycle_scanned.discard((path, model.trained_at))
-                return
-            if self._write(project_path, result, threshold) is None:
-                return
-            name = Path(path).name
-            n = len(result.records)
-            self.status.setText(f"While cycling: {n} proposal"
-                                f"{'' if n == 1 else 's'} on {name}.")
-            self.proposals_shown.emit(path,
-                                      list(self._file_records.get(path, [])))
-            self._enable()
-        self._start(CYCLE, job, done)
 
     # -- closing ------------------------------------------------------------------
 
@@ -1208,14 +1028,23 @@ class FindObjectsWindow(QWidget):
         """Grow the window when its wrapped text is cut short - the
         training set's description and the test split's scores take more
         lines than it opened with. Never shrinks it, never past the
-        screen."""
-        labels = (self.hint, self.set_label, self.model_label, self.status)
-        for _ in range(4):      # what else is squeezed takes its share first
-            short = sum(max(0, label.heightForWidth(label.width())
-                            - label.height())
-                        for label in labels if label.isVisible())
-            need = min(self.height() + short, self._room())
-            if short <= 0 or need <= self.height():
+        screen.
+
+        By what the labels lack less what others have spare: a short
+        window's form shares its height out unevenly (one label more than
+        its text, another less), and growing by the whole lack left gaps
+        once the form shared again. In steps, until nothing is cut."""
+        labels = [label for label in (self.hint, self.set_label,
+                                      self.model_label, self.status)
+                  if label.isVisible()]
+        for _ in range(12):
+            gaps = [label.heightForWidth(label.width()) - label.height()
+                    for label in labels]
+            if max(gaps, default=0) <= 0:
+                return
+            need = min(self.height() + max(sum(gaps), FIT_STEP),
+                       self._room())
+            if need <= self.height():
                 return
             self.resize(self.width(), need)
 
@@ -1236,11 +1065,6 @@ class FindObjectsWindow(QWidget):
         self.save_settings()
         self._closing = True            # whatever ends now is not wanted
         self._probe.stop()
-        self._cycle_queue.clear()
-        self._pending = None
-        self._after_load = None
-        if self.cycling.isChecked():
-            self.cycling_changed.emit(False)
         if self._worker is not None:
             worker = self._worker
             worker.stop()
@@ -1264,34 +1088,6 @@ class FindObjectsWindow(QWidget):
                 self._worker = None
         super().closeEvent(event)
         self.closed.emit()
-
-
-def images_near(project, lat: float, lon: float, distance_m: float,
-                exclude: str = "") -> list:
-    """The project's images covering (lat, lon), or within ``distance_m``
-    of it: its place lies on the image, or within that many metres of
-    its edges (by the image's own metres a pixel)."""
-    out = []
-    for image in project.images.values():
-        if image.path == exclude or not image.original_width:
-            continue
-        try:
-            place = image.latlon_to_pixel(lat, lon)
-        except Exception:  # noqa: BLE001 - a broken transform: not near
-            place = None
-        if place is None:
-            continue
-        margin = 0.0
-        if distance_m > 0:
-            per = metres_per_pixel(image)
-            if per is None:
-                continue
-            margin = distance_m / per[0]
-        x, y = place
-        if (-margin <= x <= image.original_width + margin
-                and -margin <= y <= image.original_height + margin):
-            out.append(image)
-    return out
 
 
 def describe_held(info: dict) -> str:
