@@ -4,10 +4,14 @@ run it on the images nobody has labelled (2026-12-09).
 The window has two halves. **The detector**: the square of ground it
 looks at, in metres, and the snippet size it is resampled to, in pixels;
 the classes it learns (any class with MIN_LABELS labels, each of which
-can be left out); the second look at each proposal's class; the check on
-held-back images; Train. The trained detector is kept beside the project
-and read back when the window opens, and the window says when the labels
-have changed since it was trained. **Finding objects**: the threshold,
+can be left out); the second look at each proposal's class; the training
+set (Ryan, 2026-12-09) - the HDF5 file of snippets it learns from, beside
+the project unless another is chosen, with its split shares, the most
+hard negatives a label, the batch size, the epochs at most and the
+mining rounds; Train, and Save / Load Weights. The trained detector is
+kept beside the project and read back when the window opens, and the
+window says when the labels have changed since it was trained, and how
+it scored on the test split. **Finding objects**: the threshold,
 and the three ways to run it (Ryan, 2026-12-09) - the selected group,
 the images near a picked object (a label's right-click), and each image
 a cycle shows. Proposals go into the file beside the project, which
@@ -26,20 +30,23 @@ from pathlib import Path
 
 from PyQt5.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
-                             QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                             QListWidget, QListWidgetItem, QProgressBar,
-                             QPushButton, QSpinBox, QVBoxLayout, QWidget)
+                             QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                             QLabel, QListWidget, QListWidgetItem,
+                             QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
+                             QWidget)
 
 from ..model_review.ledger import DEFAULT_TOLERANCE_PX
 from ..model_review.outcomes import _named_among, read_records
 from ..settings_scope import settings as app_settings
-from . import detections, session
+from . import detections, session, trainingset, update
 from .snippet import metres_per_pixel
-from .train import Stopped
+from .train import PATIENCE, Stopped
 
 _SETTINGS_KEY = "detection/settings"
+_SETS_KEY = "detection/training_sets"      # project path -> chosen file
 CLOSE_WAIT_MS = 5000            # closing waits this long for the work
-TRAIN, SCAN, LOAD, CYCLE = "train", "scan", "load", "cycle"
+TRAIN, SCAN, LOAD, CYCLE, UPDATE, WEIGHTS = ("train", "scan", "load",
+                                             "cycle", "update", "weights")
 VIEW_CHOICES = ((8, "8 - any angle (overhead imagery)"),
                 (2, "2 - upright, and mirrored"),
                 (1, "1 - as it is"))
@@ -167,13 +174,14 @@ class FindObjectsWindow(QWidget):
         self.hint.setWordWrap(True)
         form.addRow("", self.hint)
         for spin in (self.metres, self.pixels):
-            spin.valueChanged.connect(lambda _v: self._show_hint())
+            spin.valueChanged.connect(lambda _v: self._on_square())
 
         self.classes = QListWidget()
         self.classes.setToolTip(
             "The classes it learns. A class needs "
             f"{session.MIN_LABELS} labels; untick one to leave it out.")
         self.classes.setMaximumHeight(130)
+        self.classes.setMinimumHeight(4 * self.fontMetrics().height())
         form.addRow("Classes", self.classes)
 
         look = QHBoxLayout()
@@ -193,20 +201,120 @@ class FindObjectsWindow(QWidget):
         look.addWidget(self.views)
         look.addStretch(1)
         form.addRow("", look)
-        self.check = QCheckBox("Check on held-back images first")
-        self.check.setToolTip(
-            "Hold back a quarter of the fully labelled images, train without\n"
-            "them and score it on them - what to expect on images nobody has\n"
-            "labelled - then train on everything.")
-        form.addRow("", self.check)
+
+        set_row = QHBoxLayout()
+        self.set_name = QLabel("")
+        self.set_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        set_row.addWidget(self.set_name, 1)
+        self.choose_set_button = QPushButton("Choose...")
+        self.choose_set_button.setToolTip(
+            "Keep the training set in another file, or add to one made\n"
+            "before. A file holds snippets of one square and size.")
+        self.choose_set_button.clicked.connect(self.choose_training_set)
+        set_row.addWidget(self.choose_set_button)
+        self.default_set_button = QPushButton("Default")
+        self.default_set_button.setToolTip(
+            "The training set beside the project for the square set above.")
+        self.default_set_button.clicked.connect(self.default_training_set)
+        set_row.addWidget(self.default_set_button)
+        self.update_button = QPushButton("Update")
+        self.update_button.setToolTip(
+            "Cut the snippets of the labels added since, and of the ground\n"
+            "round them, without training (Train does this first).")
+        self.update_button.clicked.connect(self.update_training_set)
+        set_row.addWidget(self.update_button)
+        form.addRow("Training set", set_row)
+        self.set_label = QLabel("")
+        self.set_label.setWordWrap(True)
+        self.set_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("", self.set_label)
+
+        split = QHBoxLayout()
+        self.train_share = QSpinBox()
+        self.train_share.setRange(1, 100)
+        self.train_share.setSuffix(" % train")
+        self.validate_share = QSpinBox()
+        self.validate_share.setRange(0, 99)
+        self.validate_share.setSuffix(" % validate")
+        for spin in (self.train_share, self.validate_share):
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(lambda _v: self._show_test_share())
+        self.test_share = QLabel("")
+        split.addWidget(self.train_share)
+        split.addWidget(self.validate_share)
+        split.addWidget(self.test_share)
+        split.addStretch(1)
+        tip = ("Each new snippet goes to train, validate or test at random,\n"
+               "each class near these shares; a linked object's views stay\n"
+               "together. It learns on train, keeps the epoch best on\n"
+               "validate, and is scored on test. Rows keep their split.")
+        for widget in (self.train_share, self.validate_share,
+                       self.test_share):
+            widget.setToolTip(tip)
+        form.addRow("Split", split)
+
+        negatives = QHBoxLayout()
+        self.ratio = QDoubleSpinBox()
+        self.ratio.setRange(1.0, 100.0)
+        self.ratio.setDecimals(0)
+        self.ratio.setSuffix(" x")
+        self.ratio.setKeyboardTracking(False)
+        self.ratio.setToolTip(
+            "Hard negatives - ground away from the labels on fully labelled\n"
+            "images, ignored proposals, and its own mistakes - at most this\n"
+            "many times the labels, in each split.")
+        negatives.addWidget(self.ratio)
+        negatives.addWidget(QLabel("the labels at most"))
+        negatives.addStretch(1)
+        form.addRow("Hard negatives", negatives)
+
+        learning = QHBoxLayout()
+        self.batch = QSpinBox()
+        self.batch.setRange(8, 4096)
+        self.batch.setToolTip("Snippets in each step of learning.")
+        self.epochs = QSpinBox()
+        self.epochs.setRange(1, 1000)
+        self.epochs.setToolTip(
+            "Passes over the training split at most: it stops sooner when\n"
+            f"the validation loss has not improved for {PATIENCE} passes,\n"
+            "and keeps the best pass.")
+        self.mining = QSpinBox()
+        self.mining.setRange(0, 5)
+        self.mining.setToolTip(
+            "After learning, look at fully labelled images for places it is\n"
+            "sure of away from every label - its mistakes - add them to the\n"
+            "training set as hard negatives and learn again; this many times.")
+        for spin in (self.batch, self.epochs, self.mining):
+            spin.setKeyboardTracking(False)
+        learning.addWidget(QLabel("batch"))
+        learning.addWidget(self.batch)
+        learning.addWidget(QLabel("epochs at most"))
+        learning.addWidget(self.epochs)
+        learning.addWidget(QLabel("mining rounds"))
+        learning.addWidget(self.mining)
+        learning.addStretch(1)
+        form.addRow("Learning", learning)
+
         train_row = QHBoxLayout()
         self.train_button = QPushButton("Train")
         self.train_button.setToolTip(
-            "Learn from the project's labels. An image with any label counts\n"
-            "as fully labelled: everything away from its labels is learnt as\n"
-            "background.")
+            "Bring the training set up to date with the project's labels and\n"
+            "learn from it. An image with any label counts as fully labelled:\n"
+            "everything away from its labels is a hard negative.")
         self.train_button.clicked.connect(self.train)
         train_row.addWidget(self.train_button)
+        self.save_weights_button = QPushButton("Save Weights...")
+        self.save_weights_button.setToolTip(
+            "Keep the trained detector in a file of your choosing, to load\n"
+            "into this or another project later.")
+        self.save_weights_button.clicked.connect(self.save_weights)
+        train_row.addWidget(self.save_weights_button)
+        self.load_weights_button = QPushButton("Load Weights...")
+        self.load_weights_button.setToolTip(
+            "Use a detector saved before, without training: it is kept\n"
+            "beside the project in place of the one there.")
+        self.load_weights_button.clicked.connect(self.load_weights)
+        train_row.addWidget(self.load_weights_button)
         train_row.addStretch(1)
         form.addRow("", train_row)
         self.model_label = QLabel("Not trained yet.")
@@ -303,12 +411,17 @@ class FindObjectsWindow(QWidget):
         shown = {self.classes.item(i).data(Qt.UserRole)
                  for i in range(self.classes.count())}
         left_out += [name for name in stored.left_out if name not in shown]
+        train_share = self.train_share.value()
+        validate_share = min(self.validate_share.value(), 100 - train_share)
         return session.Settings(
             metres=self.metres.value(), pixels=self.pixels.value(),
-            left_out=sorted(set(left_out)), mining=stored.mining,
+            left_out=sorted(set(left_out)),
+            split=[train_share, validate_share,
+                   100 - train_share - validate_share],
+            ratio=self.ratio.value(), batch=self.batch.value(),
+            epochs=self.epochs.value(), mining=self.mining.value(),
             second_look=self.second_look.isChecked(),
             views=int(self.views.currentData()),
-            check=self.check.isChecked(),
             threshold=self.threshold.value(), seed=stored.seed)
 
     def _stored_settings(self) -> session.Settings:
@@ -327,12 +440,125 @@ class FindObjectsWindow(QWidget):
         index = self.views.findData(stored.views)
         self.views.setCurrentIndex(index if index >= 0 else 0)
         self.views.setEnabled(stored.second_look)
-        self.check.setChecked(stored.check)
+        self.train_share.setValue(stored.split[0])
+        self.validate_share.setValue(stored.split[1])
+        self._show_test_share()
+        self.ratio.setValue(stored.ratio)
+        self.batch.setValue(stored.batch)
+        self.epochs.setValue(stored.epochs)
+        self.mining.setValue(stored.mining)
         self.threshold.setValue(stored.threshold)
 
     def save_settings(self):
         app_settings().setValue(_SETTINGS_KEY,
                                 json.dumps(self.settings().to_dict()))
+
+    def _show_test_share(self):
+        self.validate_share.setMaximum(100 - self.train_share.value())
+        test = 100 - self.train_share.value() - self.validate_share.value()
+        self.test_share.setText(f"{test} % test")
+
+    # -- the training set ---------------------------------------------------------
+
+    def _chosen_sets(self) -> dict:
+        """project path -> the training set file the user chose for it."""
+        try:
+            data = json.loads(str(app_settings().value(_SETS_KEY, "") or "{}"))
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _choose_set(self, project_path: str, set_path: "str | None"):
+        chosen = self._chosen_sets()
+        if set_path:
+            chosen[project_path] = set_path
+        else:
+            chosen.pop(project_path, None)
+        app_settings().setValue(_SETS_KEY, json.dumps(chosen))
+
+    def training_set_path(self) -> "Path | None":
+        """The file the training set is kept in: the one chosen for the
+        project, else the default beside it for the square set."""
+        project = self._project_path()
+        if project is None:
+            return None
+        chosen = self._chosen_sets().get(project)
+        if chosen:
+            return Path(chosen)
+        return trainingset.default_path(project, self.metres.value(),
+                                        self.pixels.value())
+
+    def _show_set(self):
+        path = self.training_set_path()
+        if path is None:
+            self.set_name.setText("")
+            self.set_label.setText("")
+            return
+        chosen = bool(self._chosen_sets().get(self._project_path()))
+        self.set_name.setText(path.name + ("" if chosen else " (default)"))
+        self.set_name.setToolTip(str(path))
+        info = trainingset.describe_file(path)
+        if info is None:
+            self.set_label.setText(
+                "Not a training set: choose another file." if path.exists()
+                and path.stat().st_size else
+                "Not made yet: Train or Update cuts the snippets into it.")
+            return
+        if (abs(info["metres"] - self.metres.value()) > 1e-6
+                or info["pixels"] != self.pixels.value()):
+            self.set_label.setText(
+                f"It holds {info['metres']:g} m squares at {info['pixels']} "
+                f"px, not the square set above: set the square back, or "
+                f"choose another file.")
+            return
+        self.set_label.setText(describe_held(info))
+
+    def choose_training_set(self):
+        project = self._project_path()
+        if project is None:
+            return
+        current = self.training_set_path()
+        picked = self._ask_set_path(str(current) if current else "")
+        if not picked:
+            return
+        info = trainingset.describe_file(picked)
+        if info is None and Path(picked).exists() and \
+                Path(picked).stat().st_size:
+            self.status.setText(f"{Path(picked).name} is not a training set "
+                                "(an HDF5 export is added to only by Export).")
+            return
+        self._choose_set(project, str(picked))
+        if info is not None:
+            # A file made before decides the square.
+            self.metres.setValue(info["metres"])
+            self.pixels.setValue(info["pixels"])
+        self._show_set()
+        self._show_model()
+        self._enable()
+
+    def default_training_set(self):
+        project = self._project_path()
+        if project is None:
+            return
+        self._choose_set(project, None)
+        self._show_set()
+        self._enable()
+
+    def _ask_set_path(self, start: str) -> str:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Training Set", start, "Training sets (*.h5)",
+            options=QFileDialog.DontConfirmOverwrite)
+        return path
+
+    def _ask_save_weights(self, start: str) -> str:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Weights", start, "Detector weights (*.pt)")
+        return path
+
+    def _ask_load_weights(self, start: str) -> str:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Weights", start, "Detector weights (*.pt)")
+        return path
 
     # -- what the project says -------------------------------------------------
 
@@ -364,8 +590,13 @@ class FindObjectsWindow(QWidget):
                     detections.detector_path(path).exists():
                 self._load_model(detections.detector_path(path))
         self._read_file_records()
+        self._show_set()
         self._show_model()
         self._enable()
+
+    def _on_square(self):
+        self._show_hint()
+        self._show_set()
 
     def _fill_classes(self):
         project = self._project()
@@ -460,7 +691,7 @@ class FindObjectsWindow(QWidget):
                  f"{', '.join(model.classes)}; "
                  f"{model.spec.metres:g} m square at {model.spec.pixels} px"
                  f"{', second look' if model.namer is not None else ''}."]
-        summary = session.check_summary(model.check)
+        summary = session.scores_summary(model.scores)
         if summary:
             lines.append(summary + ".")
         if self._labels_changed():
@@ -475,8 +706,9 @@ class FindObjectsWindow(QWidget):
         project = self._project()
         notes = self._notes()
         classes = session.taught_classes(project, settings, notes)
-        gathered = session.training_sources(project, settings, notes, classes)
-        return gathered.signature != self._model.signature
+        facts = update.project_facts(project, settings.spec(), notes)
+        return session.signature(facts, settings, classes) \
+            != self._model.signature
 
     def _poll_torch(self):
         """Whether training can run: PyTorch looked for on a thread (the
@@ -513,13 +745,23 @@ class FindObjectsWindow(QWidget):
                  and self._project_path() is not None)
         trained = self._model is not None
         self.train_button.setEnabled(ready and not busy)
+        self.update_button.setEnabled(ready and not busy)
+        self.save_weights_button.setEnabled(ready and trained and not busy)
+        self.load_weights_button.setEnabled(ready and not busy)
+        project = self._project_path() is not None
+        self.choose_set_button.setEnabled(project and not busy)
+        self.default_set_button.setEnabled(
+            project and not busy
+            and bool(self._chosen_sets().get(self._project_path())))
         self.group_button.setEnabled(ready and trained and not busy)
         self.review_button.setEnabled(
             self._project_path() is not None and detections.proposals_path(
                 self._project_path()).exists())
         self.cycling.setEnabled(ready and trained)
         for widget in (self.metres, self.pixels, self.classes,
-                       self.second_look, self.check):
+                       self.second_look, self.train_share,
+                       self.validate_share, self.ratio, self.batch,
+                       self.epochs, self.mining):
             widget.setEnabled(not busy)
         self.views.setEnabled(not busy and self.second_look.isChecked())
         self.stop_button.setEnabled(self._worker is not None)
@@ -565,8 +807,9 @@ class FindObjectsWindow(QWidget):
         if self._closing:
             return
         what = {TRAIN: "Training", SCAN: "The run", LOAD: "Reading the "
-                "detector", CYCLE: "Looking at the cycle's image"}.get(
-                    self._job_kind, "")
+                "detector", CYCLE: "Looking at the cycle's image",
+                UPDATE: "Updating the training set",
+                WEIGHTS: "Loading the weights"}.get(self._job_kind, "")
         self.status.setText(f"{what}: {text}" if what else text)
 
     def _on_finished(self):
@@ -580,6 +823,8 @@ class FindObjectsWindow(QWidget):
         if self._closing:
             self._pending = None
             return
+        if kind in (TRAIN, UPDATE):
+            self._show_set()        # a stopped update keeps what it read
         pending, self._pending = self._pending, None
         if pending is not None:
             self._start(*pending)
@@ -591,7 +836,7 @@ class FindObjectsWindow(QWidget):
                 self.run_near(*after)
             return
         self._enable()
-        if kind != LOAD:
+        if kind not in (LOAD, WEIGHTS):
             self._next_cycle_image()
 
     def stop(self):
@@ -619,31 +864,52 @@ class FindObjectsWindow(QWidget):
                                 f"({Path(path).name}).")
         self._start(LOAD, _load_job(path), done)
 
+    def _gather(self, settings):
+        """(facts, classes, set path) for a training or an update, or
+        None with the reason said."""
+        project = self._project()
+        notes = self._notes()
+        classes = session.taught_classes(project, settings, notes)
+        facts = update.project_facts(project, settings.spec(), notes)
+        if not facts.images:
+            self.status.setText(
+                "No labelled image has georeferencing: the square is measured "
+                "in metres." if facts.no_ground else "Nothing is labelled.")
+            return None
+        set_path = self.training_set_path()
+        info = trainingset.describe_file(set_path)
+        if info is not None and (abs(info["metres"] - settings.metres) > 1e-6
+                                 or info["pixels"] != settings.pixels):
+            self.status.setText(
+                f"{set_path.name} holds {info['metres']:g} m squares at "
+                f"{info['pixels']} px: set the square back, or choose another "
+                "training set (Default makes one for this square).")
+            return None
+        return facts, classes, set_path
+
     def train(self):
-        """Learn from the project's labels, check, keep the result."""
+        """Bring the training set up to date, learn from it, keep the
+        result beside the project."""
         path = self._project_path()
         if path is None or not self.can_learn():
             return
         self.save_settings()
         settings = self.settings()
-        project = self._project()
-        notes = self._notes()
-        classes = session.taught_classes(project, settings, notes)
+        gathered = self._gather(settings)
+        if gathered is None:
+            return
+        facts, classes, set_path = gathered
         if not classes:
             self.status.setText(
                 f"No class has {session.MIN_LABELS} labels to learn from.")
             return
-        gathered = session.training_sources(project, settings, notes, classes)
-        if not gathered.sources:
-            self.status.setText("No labelled image has georeferencing: the "
-                                "square is measured in metres.")
-            return
         target = detections.detector_path(path)
-        sources, signature = gathered.sources, gathered.signature
+        order = session.class_order(self._project())
+        signature = session.signature(facts, settings, classes)
 
         def job(progress, should_stop):
-            return session.train_job(sources, classes, settings, signature,
-                                     progress, should_stop)
+            return session.train_job(facts, order, settings, set_path,
+                                     signature, progress, should_stop)
 
         def done(result):
             if self._closing or self._project_path() != path:
@@ -656,19 +922,104 @@ class FindObjectsWindow(QWidget):
                 self.status.setText(f"Trained, but could not keep it beside "
                                     f"the project: {exc}")
             else:
+                mined = sum(result.mined)
                 self.status.setText(
                     f"Trained in {result.seconds:.0f} s and kept as "
-                    f"{target.name}."
-                    + ("" if result.check else
-                       f" No check: {result.check_note}."))
+                    f"{target.name}. {describe_applied(result.applied)}"
+                    + (f"; {mined} of its mistakes added" if mined else "")
+                    + ".")
             self._model = result.model
             self._model_for = path
             self._cycle_scanned.clear()
+            self._show_set()
             self._show_model()
-        extra = (f"; {gathered.no_ground} without georeferencing left out"
-                 if gathered.no_ground else "")
-        self.status.setText(f"Training on {len(sources)} images{extra}...")
+        extra = (f"; {facts.no_ground} without georeferencing left out"
+                 if facts.no_ground else "")
+        self.status.setText(f"Training on {len(facts.images)} images{extra}...")
         self._start(TRAIN, job, done)
+
+    def update_training_set(self):
+        """Cut the snippets the training set lacks, without training."""
+        path = self._project_path()
+        if path is None or not self.can_learn():
+            return
+        self.save_settings()
+        settings = self.settings()
+        gathered = self._gather(settings)
+        if gathered is None:
+            return
+        facts, _classes, set_path = gathered
+
+        def job(progress, should_stop):
+            return session.update_job(facts, settings, set_path, progress,
+                                      should_stop)
+
+        def done(result):
+            if self._closing or self._project_path() != path:
+                return
+            self.status.setText(f"Training set updated in "
+                                f"{result.seconds:.0f} s. "
+                                f"{describe_applied(result.applied)}.")
+            self._show_set()
+        self.status.setText(f"Updating {set_path.name}...")
+        self._start(UPDATE, job, done)
+
+    def save_weights(self):
+        """The trained detector, written where the user says."""
+        if self._model is None or not self.can_learn():
+            return
+        project = self._project_path() or ""
+        start = Path(project).with_name(
+            f"{Path(project).stem}-{self._model.spec.metres:g}m-"
+            f"{self._model.spec.pixels}px.pt") if project else ""
+        picked = self._ask_save_weights(str(start))
+        if not picked:
+            return
+        from . import model as model_file
+        from .features import torch_module
+        try:
+            model_file.save(torch_module(), self._model, picked)
+        except OSError as exc:
+            self.status.setText(f"Could not save the weights: {exc}")
+            return
+        self.status.setText(f"Saved the weights as {Path(picked).name}.")
+
+    def load_weights(self):
+        """A detector saved before, in place of the one beside the
+        project: read on the worker, then kept beside the project."""
+        path = self._project_path()
+        if path is None or not self.can_learn():
+            return
+        picked = self._ask_load_weights(str(Path(path).parent))
+        if not picked:
+            return
+        target = detections.detector_path(path)
+
+        def done(model):
+            if self._closing or self._project_path() != path:
+                return
+            from . import model as model_file
+            from .features import torch_module
+            try:
+                if Path(picked).resolve() != target.resolve():
+                    model_file.save(torch_module(), model, target)
+            except OSError as exc:
+                self.status.setText(f"Read {Path(picked).name}, but could not "
+                                    f"keep it beside the project: {exc}")
+                return
+            self._model = model
+            self._model_for = path
+            self._cycle_scanned.clear()
+            # Training goes on from the square it was trained for.
+            self.metres.setValue(model.spec.metres)
+            self.pixels.setValue(model.spec.pixels)
+            self._show_model()
+            self.status.setText(
+                f"Loaded the weights in {Path(picked).name} "
+                f"({', '.join(model.classes)}; {model.spec.metres:g} m at "
+                f"{model.spec.pixels} px) and kept them as {target.name}.")
+        self.status.setText(f"Reading {Path(picked).name}...")
+        self._start(WEIGHTS, _load_job(picked), done)
 
     def _scan(self, images, what: str, open_after: bool = True):
         """Look at those of ``images`` a run looks at; write the file."""
@@ -847,6 +1198,34 @@ class FindObjectsWindow(QWidget):
         super().showEvent(event)
         self.refresh()
 
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.LayoutRequest and self.isVisible():
+            self._fit_height()
+        return handled
+
+    def _fit_height(self):
+        """Grow the window when its wrapped text is cut short - the
+        training set's description and the test split's scores take more
+        lines than it opened with. Never shrinks it, never past the
+        screen."""
+        labels = (self.hint, self.set_label, self.model_label, self.status)
+        for _ in range(4):      # what else is squeezed takes its share first
+            short = sum(max(0, label.heightForWidth(label.width())
+                            - label.height())
+                        for label in labels if label.isVisible())
+            need = min(self.height() + short, self._room())
+            if short <= 0 or need <= self.height():
+                return
+            self.resize(self.width(), need)
+
+    def _room(self) -> int:
+        """The tallest the window may grow: the screen less its frame."""
+        screen = self.screen()
+        if screen is None:
+            return self.height()
+        return screen.availableGeometry().height() - 80
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.ActivationChange and self.isActiveWindow() \
@@ -913,3 +1292,37 @@ def images_near(project, lat: float, lon: float, distance_m: float,
                 and -margin <= y <= image.original_height + margin):
             out.append(image)
     return out
+
+
+def describe_held(info: dict) -> str:
+    """What a training set holds (trainingset.describe_file), in a line."""
+    labels = info["labels"]
+    total = sum(labels.values())
+    negatives = info["background"] + info["ignored"] + info["mistakes"]
+    parts = [f"{total} label{'' if total == 1 else 's'}"
+             + (f" ({', '.join(f'{name} {n}' for name, n in labels.items() if n)})"
+                if total else ""),
+             f"{negatives} hard negatives ({info['background']} background, "
+             f"{info['mistakes']} mistakes, {info['ignored']} ignored)",
+             "split {} / {} / {}".format(*info["split"]),
+             f"{info['bytes'] / 1e6:.1f} MB"]
+    return "Holds " + "; ".join(parts) + "."
+
+
+def describe_applied(applied) -> str:
+    """What an update did (update.Applied), in a sentence."""
+    added = applied.added
+    if not added and not applied.removed:
+        text = "The training set was up to date"
+    else:
+        parts = [f"{n} {name}" for name, n in (
+            ("labels", added.get("label", 0)),
+            ("background", added.get("background", 0)),
+            ("ignored", added.get("ignored", 0)),
+            ("mistakes", added.get("mistake", 0))) if n]
+        text = ("Added " + ", ".join(parts) if parts else "Added nothing")
+        if applied.removed:
+            text += f"; {applied.removed} no longer right set aside"
+    if applied.unread:
+        text += f"; {applied.unread} on no data or unreadable left out"
+    return text

@@ -1,16 +1,37 @@
 """Training and running the detector on a project: what the window asks
 for, worked out here without Qt.
 
-The project is read on the GUI thread (``training_sources``,
-``scan_sources``) into Sources - plain copies of what the work needs - and
-the work (``train_job``, ``scan_job``) runs on a thread of its own on
-those, so the user can go on labelling while it runs. A job takes
+Training (Ryan, 2026-12-09) works from the training set (trainingset.py),
+an HDF5 file of snippets that grows with the project:
+
+1. the file is brought up to date with the project's labels
+   (update.py): every label's snippet at the square's size in metres,
+   resampled to the snippet size; the ground away from the labels on
+   fully labelled images as hard negatives, up to ``ratio`` times the
+   labels; each row given a split - train, validate, test - at random,
+   every class near the shares asked (70 / 15 / 15 unless set);
+2. the rows of the classes taught are taken, with at most ``ratio`` hard
+   negatives for each label in every split, and the head learns on the
+   train split with the focal loss in batches of ``batch``, epoch by
+   epoch, keeping the epoch whose validation loss was best;
+3. ``mining`` rounds: the detector looks at fully labelled images, and
+   where it is sure of something away from every label is a mistake,
+   kept in the file as a hard negative, split like the rest; it learns
+   again;
+4. the second look's classifier learns from the labels' own snippets,
+   enlarged, in eight turns (cached in the file);
+5. both are scored on the test split, which neither learnt from.
+
+The project is read on the GUI thread (``update.project_facts``,
+``scan_sources``) into plain copies, and the work (``train_job``,
+``update_job``, ``scan_job``) runs on a thread of its own on those, so
+the user can go on labelling while it runs. A job takes
 ``progress(text, done, total)`` and ``should_stop()``, and gives back its
 result, or raises train.Stopped.
 """
 from __future__ import annotations
 
-import hashlib
+import math
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -20,15 +41,18 @@ import numpy as np
 
 from .. import display_settings
 from ..labels import REVIEW_REJECTED
-from . import classify, evaluate, scan, train
+from . import classify, scan, train, update
+from . import trainingset as ts
 from .detections import Notes, record_of
 from .model import Model
 from .snippet import SnippetSpec, scale_of
 
 MIN_LABELS = 10                 # a class is taught from this many labels
-CHECK_SHARE = 0.25              # of the fully labelled images, held back
-CHECK_MIN_IMAGES = 4            # fully labelled images a check needs
-CHECK_MAX_IMAGES = 6            # held-back images scanned at most
+MINING_IMAGES = 20              # fully labelled images looked at a round
+MINED_PER_IMAGE = 100           # mistakes kept from one image at most
+MINED_FLOOR = 0.2               # a mistake is at least this sure
+NAMER_PER_CLASS = 500           # labels of a class the second look learns
+LOOK_BATCH = 32                 # labels' snippets described at once
 
 
 @dataclass
@@ -37,15 +61,22 @@ class Settings:
     metres: float = 30.0
     pixels: int = 100
     left_out: list = field(default_factory=list)    # classes not taught
+    split: list = field(default_factory=lambda: [70, 15, 15])   # percent
+    ratio: float = 10.0         # hard negatives at most, per label
+    batch: int = 64
+    epochs: int = 100           # at most; early stopping ends most sooner
     mining: int = 1
     second_look: bool = True
     views: int = classify.VIEWS
-    check: bool = True
     threshold: float = 0.5
     seed: int = 0
 
     def spec(self) -> SnippetSpec:
         return SnippetSpec(float(self.metres), int(self.pixels))
+
+    def shares(self) -> tuple:
+        total = float(sum(self.split))
+        return tuple(s / total for s in self.split)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,7 +91,9 @@ class Settings:
                 continue
             current = getattr(out, key)
             try:
-                if isinstance(current, list):
+                if key == "split":
+                    value = [int(v) for v in value]
+                elif isinstance(current, list):
                     value = [str(v) for v in value] \
                         if isinstance(value, list) else current
                 elif isinstance(current, bool):
@@ -74,8 +107,14 @@ class Settings:
             out.spec()
         except ValueError:
             return cls()
+        if (len(out.split) != 3 or any(s < 0 for s in out.split)
+                or out.split[0] <= 0 or sum(out.split) != 100):
+            out.split = [70, 15, 15]
         out.views = out.views if out.views in (1, 2, 8) else classify.VIEWS
-        out.mining = min(max(int(out.mining), 0), 3)
+        out.mining = min(max(int(out.mining), 0), 5)
+        out.ratio = min(max(float(out.ratio), 1.0), 100.0)
+        out.batch = min(max(int(out.batch), 8), 4096)
+        out.epochs = min(max(int(out.epochs), 1), 1000)
         out.threshold = min(max(float(out.threshold), 0.05), 0.99)
         return out
 
@@ -92,86 +131,34 @@ def class_counts(project, notes: Notes | None = None) -> Counter:
     return counts
 
 
+def class_order(project) -> list[str]:
+    counts = class_counts(project)
+    return list(project.classes) + sorted(set(counts) - set(project.classes))
+
+
 def taught_classes(project, settings: Settings,
                    notes: Notes | None = None) -> list[str]:
     """The classes a training would teach: MIN_LABELS labels or more,
     and not left out; in the project's order."""
     counts = class_counts(project, notes)
-    order = list(project.classes) + sorted(set(counts) - set(project.classes))
-    return [name for name in order
+    return [name for name in class_order(project)
             if counts.get(name, 0) >= MIN_LABELS
             and name not in settings.left_out]
 
 
 def is_complete(image, notes: Notes) -> bool:
-    """Every object on the image is labelled (Ryan, 2026-12-09: any label
-    means all are) - unless every label on it came from the detector's
-    own proposals, which say only what the detector found."""
-    return any(label.id not in notes.imported for label in image.labels)
+    """update.is_complete, by the proposals file's notes."""
+    return update.is_complete(image, notes.imported)
 
 
-def _source(image, spec: SnippetSpec, scale) -> train.Source:
-    return train.Source(
-        path=image.path, name=image.name, group=image.group or "",
-        width=int(image.original_width), height=int(image.original_height),
-        scale=scale, display=display_settings.for_image(image.path))
-
-
-@dataclass
-class Gathered:
-    sources: list               # train.Source
-    no_ground: int = 0          # images left out: not georeferenced
-    signature: str = ""
-
-
-def training_sources(project, settings: Settings, notes: Notes,
-                     classes: list[str]) -> Gathered:
-    """Every image training learns from: one with labels, a hard
-    negative source, or one with ignored proposals on it."""
-    spec = settings.spec()
-    taught = set(classes)
-    out, no_ground = [], 0
-    for image in project.images.values():
-        ignored = notes.ignored.get(image.path, [])
-        hard = bool(getattr(image, "hard_negative_source", False))
-        if not image.labels and not hard and not ignored:
-            continue
-        scale = scale_of(image, spec)
-        if scale is None:
-            no_ground += 1
-            continue
-        source = _source(image, spec, scale)
-        for label in image.labels:
-            place = (float(label.pixel_x), float(label.pixel_y))
-            if (getattr(label, "review", "") != REVIEW_REJECTED
-                    and label.class_name in taught):
-                source.objects.append(place + (label.class_name,))
-            else:
-                source.others.append(place)
-        source.ignored = list(ignored)
-        source.complete = hard or is_complete(image, notes)
-        out.append(source)
-    out.sort(key=lambda s: s.path)
-    return Gathered(out, no_ground, signature(out, settings, classes))
-
-
-def signature(sources: list, settings: Settings, classes: list[str]) -> str:
-    """A fingerprint of what a training would learn from: the places and
-    classes on each image, whether it counts as fully labelled, and the
-    settings. Equal fingerprints, nothing to learn anew."""
-    digest = hashlib.sha256()
-    digest.update(repr((settings.metres, settings.pixels, settings.mining,
-                        settings.second_look, settings.views,
-                        list(classes))).encode())
-    for source in sources:
-        digest.update(repr((source.path, source.complete,
-                            sorted((round(x, 1), round(y, 1), c)
-                                   for x, y, c in source.objects),
-                            sorted((round(x, 1), round(y, 1))
-                                   for x, y in source.others),
-                            sorted((round(x, 1), round(y, 1))
-                                   for x, y in source.ignored))).encode())
-    return digest.hexdigest()
+def signature(facts: update.Facts, settings: Settings,
+              classes: list[str]) -> str:
+    """What a training learns from (update.signature) with the settings
+    that change what is learnt."""
+    return update.signature(facts, (
+        settings.metres, settings.pixels, list(settings.split),
+        settings.ratio, settings.batch, settings.epochs, settings.mining,
+        settings.second_look, settings.views, list(classes)))
 
 
 def needs_scan(image, notes: Notes) -> bool:
@@ -180,6 +167,13 @@ def needs_scan(image, notes: Notes) -> bool:
     if getattr(image, "hard_negative_source", False):
         return False
     return not image.labels or not is_complete(image, notes)
+
+
+def _source(image, scale) -> train.Source:
+    return train.Source(
+        path=image.path, name=image.name, group=image.group or "",
+        width=int(image.original_width), height=int(image.original_height),
+        scale=scale, display=display_settings.for_image(image.path))
 
 
 def scan_sources(images, spec: SnippetSpec, notes: Notes) -> tuple:
@@ -193,153 +187,422 @@ def scan_sources(images, spec: SnippetSpec, notes: Notes) -> tuple:
         if scale is None:
             no_ground += 1
             continue
-        out.append(_source(image, spec, scale))
+        out.append(_source(image, scale))
     return out, no_ground
 
 
-def square_px(source: train.Source, spec: SnippetSpec) -> float:
+def square_px(source, spec: SnippetSpec) -> float:
     """The snippet's square in the image's own pixels."""
     return spec.pixels / max(source.scale[0], 1e-9)
 
 
-# -- training -------------------------------------------------------------------
+# -- the rows a training learns from ------------------------------------------
+
+@dataclass
+class Chosen:
+    """The rows of the training set a fit learns from."""
+    rows: np.ndarray            # row indices
+    y: np.ndarray               # 0 background, 1.. the classes
+    split: np.ndarray
+    classes: list
+
+    def counts(self) -> dict:
+        out = {}
+        for s, name in enumerate(ts.SPLIT_NAMES):
+            here = self.split == s
+            out[name] = {"labels": int((here & (self.y > 0)).sum()),
+                         "hard_negatives": int((here & (self.y == 0)).sum())}
+        return out
+
+
+def taught_in(table: ts.Table, settings: Settings, order: list[str]) -> list:
+    """The classes taught: MIN_LABELS label rows or more in the file, not
+    left out; in the project's order."""
+    active = table.active() & (table.kinds == ts.LABEL)
+    counts = Counter(table.classes[c] for c in table.labels[active])
+    names = [n for n in order if n in counts] + sorted(set(counts) - set(order))
+    return [n for n in names if counts[n] >= MIN_LABELS
+            and n not in settings.left_out]
+
+
+def choose_rows(table: ts.Table, classes: list[str], ratio: float,
+                rng) -> Chosen:
+    """Every active label row of ``classes``; and, split by split, hard
+    negatives up to ``ratio`` times that split's labels: the ignored
+    places first (the user's own word), then the detector's mistakes up
+    to half of what is left, then background, either kind taking up what
+    the other leaves."""
+    index = {name: i + 1 for i, name in enumerate(classes)}
+    active = table.active()
+    names = table.classes
+    rows, ys, splits = [], [], []
+    labels = [r for r in np.flatnonzero(active & (table.kinds == ts.LABEL))
+              if names[table.labels[r]] in index]
+    for s in range(3):
+        mine = [r for r in labels if table.split[r] == s]
+        rows += mine
+        ys += [index[names[table.labels[r]]] for r in mine]
+        cap = int(math.floor(ratio * len(mine)))
+        here = active & (table.split == s)
+        ignored = np.flatnonzero(here & (table.kinds == ts.IGNORED))
+        mistakes = np.flatnonzero(here & (table.kinds == ts.MISTAKE))
+        background = np.flatnonzero(here & (table.kinds == ts.BACKGROUND))
+        take = list(_some(ignored, cap, rng))
+        left = cap - len(take)
+        m = min(len(mistakes), max(left // 2, left - len(background)))
+        take += list(_some(mistakes, m, rng))
+        take += list(_some(background, cap - len(take), rng))
+        rows += take
+        ys += [0] * len(take)
+        splits += [s] * (len(mine) + len(take))
+    order = np.argsort(rows, kind="stable")
+    return Chosen(np.asarray(rows, np.int64)[order],
+                  np.asarray(ys, np.int64)[order],
+                  np.asarray(splits, np.int64)[order], list(classes))
+
+
+def _some(rows: np.ndarray, count: int, rng) -> np.ndarray:
+    count = max(0, int(count))
+    if len(rows) <= count:
+        return rows
+    return np.sort(rng.choice(rows, count, replace=False))
+
+
+# -- scores -----------------------------------------------------------------------
+
+def average_precision(scores: np.ndarray, truth: np.ndarray) -> float:
+    """Area under the precision-recall curve of ``scores`` for ``truth``,
+    precision made non-increasing (as evaluate.summary)."""
+    if not truth.any():
+        return 0.0
+    order = np.argsort(-scores, kind="stable")
+    hits = np.cumsum(truth[order])
+    precision = hits / np.arange(1, len(order) + 1)
+    recall = hits / truth.sum()
+    envelope = np.maximum.accumulate(precision[::-1])[::-1]
+    steps = np.diff(np.concatenate([[0.0], recall]))
+    return float((steps * envelope).sum())
+
+
+def detector_scores(probs: np.ndarray, y: np.ndarray, classes: list,
+                    threshold: float) -> dict:
+    """The detector on test rows: of the labels, how many it is sure of
+    (``threshold``) and names right; of the hard negatives, how many it
+    takes for objects; average precision of something-is-here; and per
+    class, precision and recall."""
+    objectness = 1.0 - probs[:, 0]
+    named = np.argmax(probs[:, 1:], axis=1) + 1 if probs.shape[1] > 1 \
+        else np.ones(len(y), np.int64)
+    is_object = y > 0
+    found = objectness >= threshold
+    hits = found & is_object
+    out = {
+        "threshold": float(threshold),
+        "labels": int(is_object.sum()),
+        "hard_negatives": int((~is_object).sum()),
+        "recall": _ratio(hits.sum(), is_object.sum()),
+        "precision": _ratio(hits.sum(), found.sum()),
+        "false_alarms": _ratio((found & ~is_object).sum(), (~is_object).sum()),
+        "class_right": _ratio((hits & (named == y)).sum(), hits.sum()),
+        "average_precision": round(average_precision(objectness, is_object),
+                                   4),
+        "classes": {}}
+    for c, name in enumerate(classes, start=1):
+        said = found & (named == c)
+        right = said & (y == c)
+        out["classes"][name] = {
+            "labels": int((y == c).sum()),
+            "recall": _ratio(right.sum(), (y == c).sum()),
+            "precision": _ratio(right.sum(), said.sum())}
+    return out
+
+
+def namer_scores(probs: np.ndarray, y: np.ndarray, classes: list) -> dict:
+    """The second look on the test labels: how often it names the class."""
+    named = np.argmax(probs, axis=1) if len(probs) else np.zeros(0, np.int64)
+    out = {"labels": int(len(y)), "right": _ratio((named == y).sum(), len(y)),
+           "classes": {}}
+    for c, name in enumerate(classes):
+        out["classes"][name] = {
+            "labels": int((y == c).sum()),
+            "right": _ratio(((named == c) & (y == c)).sum(), (y == c).sum())}
+    return out
+
+
+def _ratio(a, b) -> float | None:
+    return round(float(a) / float(b), 4) if b else None
+
+
+def scores_summary(scores: dict | None) -> str:
+    """One line of the test split's scores for the window."""
+    if not scores or not scores.get("detector"):
+        return ""
+    d = scores["detector"]
+
+    def pct(value):
+        return "-" if value is None else f"{value:.0%}"
+    text = (f"On the test split ({d['labels']} labels, {d['hard_negatives']} "
+            f"hard negatives) at {d['threshold']:.2f}: found "
+            f"{pct(d['recall'])} of the labels (precision "
+            f"{pct(d['precision'])}) and took {pct(d['false_alarms'])} of the "
+            f"hard negatives for objects; average precision "
+            f"{d['average_precision']:.2f}; class right {pct(d['class_right'])}")
+    n = scores.get("namer")
+    if n and n.get("labels"):
+        text += f" ({pct(n['right'])} with the second look)"
+    return text
+
+
+# -- training ---------------------------------------------------------------------
 
 @dataclass
 class TrainResult:
     model: Model
-    check: dict | None          # the held-back check's scores, or None
-    check_note: str = ""        # why there was no check
+    applied: update.Applied
+    held: dict | None           # trainingset.describe_file after
+    seconds: float = 0.0
+    mined: list = field(default_factory=list)       # rows added a round
+
+
+@dataclass
+class UpdateResult:
+    applied: update.Applied
+    held: dict | None
     seconds: float = 0.0
 
 
-def _check_radius(source: train.Source, spec: SnippetSpec) -> float:
-    """A label counts as found within a quarter of the square."""
-    return 0.25 * square_px(source, spec)
+def update_job(facts: update.Facts, settings: Settings, set_path,
+               progress=None, should_stop=None) -> UpdateResult:
+    """Bring the training set at ``set_path`` up to date with ``facts``.
+    Runs on a worker thread."""
+    from .features import load_trunk, torch_module
+    torch = torch_module()
+    progress = progress or (lambda text, done, total: None)
+    began = time.perf_counter()
+    progress("Loading ResNet18", 0, 1)
+    trunk = load_trunk(torch)
+    with ts.TrainingSet(set_path, settings.metres, settings.pixels) as tset:
+        applied = _update(torch, trunk, tset, facts, settings, progress,
+                          should_stop)
+    return UpdateResult(applied, ts.describe_file(set_path),
+                        time.perf_counter() - began)
 
 
-def _check_sets(sources, settings: Settings, rng):
-    """(held back, note): fully labelled images with taught objects."""
-    complete = [i for i, s in enumerate(sources) if s.complete and s.objects]
-    if not settings.check:
-        return [], "the check was switched off"
-    if len(complete) < CHECK_MIN_IMAGES:
-        return [], (f"a check needs {CHECK_MIN_IMAGES} fully labelled "
-                    f"images; there are {len(complete)}")
-    count = min(CHECK_MAX_IMAGES,
-                max(1, int(round(CHECK_SHARE * len(complete)))))
-    held = sorted(int(i) for i in rng.choice(complete, count, replace=False))
-    return held, ""
+def _update(torch, trunk, tset, facts, settings, progress, should_stop):
+    rng = np.random.default_rng()
+    progress("Comparing the training set with the labels", 0, 1)
+    plan = update.plan_update(tset.table(), facts, settings.pixels,
+                              settings.ratio, settings.shares(), rng)
+    return update.apply_update(torch, trunk, tset, plan, facts, progress,
+                               should_stop)
 
 
-def train_job(sources: list, classes: list[str], settings: Settings,
-              signature_: str = "", progress=None, should_stop=None
-              ) -> TrainResult:
-    """Read, check (a quarter of the fully labelled images held back,
-    trained without and scanned), then train on everything. Runs on a
-    worker thread."""
+def train_job(facts: update.Facts, order: list[str], settings: Settings,
+              set_path, signature_: str = "", progress=None,
+              should_stop=None) -> TrainResult:
+    """Update the training set, learn from it, mine, score on the test
+    split (see the module). ``order``: the project's classes, in order.
+    Runs on a worker thread."""
     from .features import load_trunk, torch_module
     torch = torch_module()
     progress = progress or (lambda text, done, total: None)
     began = time.perf_counter()
     spec = settings.spec()
     rng = np.random.default_rng(settings.seed)
-    if not classes:
-        raise ValueError(f"no class has {MIN_LABELS} labels to learn from")
     progress("Loading ResNet18", 0, 1)
     trunk = load_trunk(torch)
-    squares = train.plan(sources, rng)
-    described = train.describe(torch, trunk, sources, squares, classes, spec,
-                               rng, progress, should_stop)
-    if not any((d.y > 0).any() for d in described):
-        raise ValueError("none of the labels could be read")
-    chips = targets = owners = None
-    named = None
-    if settings.second_look:
-        chips, targets, owners = classify.label_chips(
-            sources, classes, spec, rng, progress=progress,
-            should_stop=should_stop)
-        if len(chips):
-            progress("Describing the labels' snippets", 0, 1)
-            named = classify.describe(torch, trunk, chips, settings.views)
-    held, check_note = _check_sets(sources, settings, rng)
-    check = None
-    if held:
-        progress("Checking on held-back images", 0, 1)
-        kept = [d for d in described if d.source not in held]
-        trial = train.fit(torch, kept, classes, spec, settings.mining,
-                          settings.seed, should_stop=should_stop)
-        trial_namer = None
-        if named is not None:
-            mask = ~np.isin(owners, held)
-            if mask.any() and len(set(targets[mask])) >= 1:
-                trial_namer = classify.fit_classifier(
-                    torch, [view[mask] for view in named], targets[mask],
-                    classes, settings.views, seed=settings.seed,
-                    should_stop=should_stop)
-        check = _run_check(torch, trunk, trial, trial_namer,
-                           [sources[i] for i in held], settings, progress,
-                           should_stop)
-    progress("Training on everything", 0, 1)
-    detector = train.fit(torch, described, classes, spec, settings.mining,
-                         settings.seed, progress, should_stop)
-    namer = None
-    if named is not None:
-        namer = classify.fit_classifier(torch, named, targets, classes,
-                                        settings.views, seed=settings.seed,
-                                        should_stop=should_stop)
-    counts = {"images": len({d.source for d in described}),
-              "labels": sum(len(s.objects) for s in sources),
-              "complete": sum(1 for s in sources if s.complete),
-              "ignored": sum(len(s.ignored) for s in sources),
-              "tiles": len(described)}
-    model = Model(detector, namer, settings.to_dict(), signature_, check,
+    with ts.TrainingSet(set_path, settings.metres, settings.pixels) as tset:
+        applied = _update(torch, trunk, tset, facts, settings, progress,
+                          should_stop)
+        table = tset.table()
+        classes = taught_in(table, settings, order)
+        if not classes:
+            raise ValueError(f"no class has {MIN_LABELS} labels in the "
+                             "training set to learn from")
+        detector, chosen, X = _fit_detector(torch, tset, table, classes,
+                                            settings, spec, rng, progress,
+                                            should_stop)
+        mined = []
+        for round_ in range(settings.mining):
+            progress(f"Looking for its mistakes (round {round_ + 1} of "
+                     f"{settings.mining})", 0, 1)
+            added = mine(torch, trunk, detector, tset, facts, classes,
+                         settings, rng, progress, should_stop)
+            mined.append(added)
+            if not added:
+                break
+            table = tset.table()
+            detector, chosen, X = _fit_detector(torch, tset, table, classes,
+                                                settings, spec, rng, progress,
+                                                should_stop)
+        test = chosen.split == ts.TEST
+        scores = {"detector": detector_scores(
+            detector.probabilities(torch, X[test]), chosen.y[test], classes,
+            settings.threshold) if test.any() else None}
+        namer = None
+        if settings.second_look:
+            namer, scores["namer"] = _fit_namer(
+                torch, trunk, tset, table, classes, settings, rng, progress,
+                should_stop)
+    held = ts.describe_file(set_path)
+    detector.report.update({"mined": mined, "split": chosen.counts()})
+    counts = {"labels": int((chosen.y > 0).sum()),
+              "hard_negatives": int((chosen.y == 0).sum()),
+              "images": len({int(table.sources[r]) for r in chosen.rows}),
+              "split": chosen.counts()}
+    model = Model(detector, namer, settings.to_dict(), signature_, None,
                   counts, datetime.now(timezone.utc).strftime(
-                      "%Y-%m-%dT%H:%M:%SZ"))
-    return TrainResult(model, check, check_note,
-                       time.perf_counter() - began)
+                      "%Y-%m-%dT%H:%M:%SZ"),
+                  scores=scores, training_set=str(set_path))
+    return TrainResult(model, applied, held, time.perf_counter() - began,
+                       mined)
 
 
-def _run_check(torch, trunk, detector, namer, held, settings, progress,
-               should_stop) -> dict:
-    spec = settings.spec()
-    proposals, known = [], []
-    for i, source in enumerate(held):
-        progress(f"Checking on {source.name}", i, len(held))
-        found = _scan_one(torch, trunk, detector, namer, source, spec,
-                          evaluate_floor(settings), should_stop)
-        proposals += found
-        radius = _check_radius(source, spec)
-        known += [evaluate.Known(source.name, x, y, name, radius)
-                  for x, y, name in source.objects]
-    records = evaluate.match(proposals, known)
-    result = evaluate.summary(records, known, len(held),
-                              thresholds=(settings.threshold,))
-    row = result["rows"][0]
-    return {"images": len(held), "objects": result["objects"],
-            "average_precision": round(result["average_precision"], 4),
-            "threshold": settings.threshold,
-            "recall": round(row["recall"], 4),
-            "precision": round(row["precision"], 4),
-            "false_per_image": round(row["false_per_image"], 3),
-            "class_right": round(row["class_right"], 4)}
+def _fit_detector(torch, tset, table, classes, settings, spec, rng,
+                  progress, should_stop):
+    chosen = choose_rows(table, classes, settings.ratio, rng)
+    if not (chosen.split == ts.TRAIN).any():
+        raise ValueError("nothing in the training split to learn from")
+    progress("Reading the training set", 0, 1)
+    X = tset.features(chosen.rows)
+    fitted = train.fit_focal(
+        torch, X, chosen.y, chosen.split, len(classes) + 1,
+        batch=settings.batch, max_epochs=settings.epochs,
+        seed=settings.seed, progress=progress, should_stop=should_stop)
+    detector = train.Detector(spec, list(classes), fitted.mean, fitted.std,
+                              fitted.head)
+    detector.report = {"epochs": fitted.epochs,
+                       "best_epoch": fitted.best_epoch,
+                       "validation_loss": round(fitted.loss, 5),
+                       "labels": int((chosen.y > 0).sum()),
+                       "hard_negatives": int((chosen.y == 0).sum())}
+    return detector, chosen, X
 
 
-def evaluate_floor(settings: Settings) -> float:
-    """Proposals kept for scoring a check: below the threshold too, so
-    average precision sees the whole curve."""
-    return min(0.1, settings.threshold)
+def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
+         settings: Settings, rng, progress=None, should_stop=None) -> int:
+    """The detector's mistakes on up to MINING_IMAGES fully labelled
+    images (taken at random): the places it is at least MINED_FLOOR sure
+    of, more than KEEP_AWAY of a snippet from every label and from the
+    hard negatives already there, at most MINED_PER_IMAGE of an image,
+    surest first - added to the file as hard negatives, split like the
+    rest. Returns how many."""
+    progress = progress or (lambda text, done, total: None)
+    complete = [f for f in facts.images if f.complete]
+    if len(complete) > MINING_IMAGES:
+        pick = rng.choice(len(complete), MINING_IMAGES, replace=False)
+        complete = [complete[i] for i in sorted(pick)]
+    table = tset.table()
+    held: dict = {}
+    active = table.active() & np.isin(table.kinds, (ts.MISTAKE, ts.IGNORED))
+    for r in np.flatnonzero(active):
+        path = table.source_paths[int(table.sources[r])]
+        held.setdefault(path, []).append((table.xs[r], table.ys[r]))
+    spacing = settings.pixels / 2.0
+    added = 0
+    for i, f in enumerate(complete):
+        if should_stop is not None and should_stop():
+            raise train.Stopped()
+        progress(f"Looking for mistakes on {f.name}", i, len(complete))
+        try:
+            with f.source().resampled() as reader:
+                xs, ys, probs = scan.grid_probabilities(
+                    torch, trunk, detector, reader, should_stop=should_stop)
+                found = scan.peaks(xs, ys, probs, MINED_FLOOR, spacing)
+                if not found:
+                    continue
+                px = np.array([p[0] for p in found]) / reader.fx
+                py = np.array([p[1] for p in found]) / reader.fy
+                reach = update.keep_away_px(f, settings.pixels)
+                nx, ny = f.near()
+                far = update._far_px(px, py, nx, ny, reach)
+                there = held.get(f.path, [])
+                if there:
+                    far &= update._far_px(px, py, [p[0] for p in there],
+                                          [p[1] for p in there], reach)
+                keep = np.flatnonzero(far)[:MINED_PER_IMAGE]
+                if not len(keep):
+                    continue
+                rows = [ts.NewRow(f.path, float(px[k]), float(py[k]),
+                                  ts.HARD_NEGATIVE, ts.MISTAKE) for k in keep]
+                from .features import read_places
+                chips, described, ok = read_places(
+                    torch, trunk, reader, px[keep] * reader.fx,
+                    py[keep] * reader.fy, settings.pixels,
+                    should_stop=should_stop)
+        except train.Stopped:
+            raise
+        except Exception:  # noqa: BLE001 - an unreadable image is passed by
+            continue
+        rows = [row for row, good in zip(rows, ok) if good]
+        if not rows:
+            continue
+        current = tset.table()
+        splits = ts.assign_splits([r.class_name for r in rows],
+                                  [""] * len(rows), ts.split_counts(current),
+                                  {}, settings.shares(), rng)
+        for row, s in zip(rows, splits):
+            row.split = int(s)
+        tset.append(rows, chips[ok], described[ok], {f.path: f.mark})
+        added += len(rows)
+    return added
 
 
-def check_summary(check: dict | None) -> str:
-    if not check:
-        return ""
-    return (f"Held back {check['images']} image"
-            f"{'' if check['images'] == 1 else 's'} "
-            f"({check['objects']} objects): at {check['threshold']:.2f} it "
-            f"found {check['recall']:.0%}, {check['precision']:.0%} of what "
-            f"it proposed was right, {check['false_per_image']:.1f} false "
-            f"a image, class right {check['class_right']:.0%}; average "
-            f"precision {check['average_precision']:.2f}")
+def _fit_namer(torch, trunk, tset, table, classes, settings, rng, progress,
+               should_stop):
+    """The second look: from up to NAMER_PER_CLASS labels of each class
+    (those already described first), each label's views of its own
+    snippet enlarged, learnt on the train split, kept by the validate
+    split, scored on the test split."""
+    index = {name: i for i, name in enumerate(classes)}
+    active = table.active() & (table.kinds == ts.LABEL)
+    looked = set(int(r) for r in table.looked)
+    chosen = []
+    for name in classes:
+        rows = [int(r) for r in np.flatnonzero(active)
+                if table.classes[table.labels[r]] == name]
+        seen = [r for r in rows if r in looked]
+        fresh = [r for r in rows if r not in looked]
+        rng.shuffle(seen)
+        rng.shuffle(fresh)
+        chosen += (seen + fresh)[:NAMER_PER_CLASS]
+    chosen.sort()
+    todo = [r for r in chosen if r not in looked]
+    for start in range(0, len(todo), LOOK_BATCH):
+        if should_stop is not None and should_stop():
+            raise train.Stopped()
+        progress("Describing the labels' snippets for the second look",
+                 start, len(todo))
+        part = todo[start:start + LOOK_BATCH]
+        views = classify.describe(torch, trunk, tset.images(part), ts.VIEWS)
+        tset.add_looks(part, np.stack(views, axis=1))
+    looks = tset.looks(chosen)
+    rows = [r for r in chosen if r in looks]
+    if not rows:
+        return None, None
+    v = settings.views
+    y = np.array([index[table.classes[table.labels[r]]] for r in rows])
+    split = np.array([int(table.split[r]) for r in rows])
+    stack = np.stack([looks[r][:v] for r in rows])      # (n, v, 512)
+    train_like = split != ts.TEST
+    X = stack[train_like].reshape(-1, stack.shape[-1])
+    fitted = train.fit_focal(
+        torch, X, np.repeat(y[train_like], v),
+        np.repeat(split[train_like], v), len(classes), batch=settings.batch,
+        max_epochs=settings.epochs, seed=settings.seed,
+        alpha=train.class_alphas(np.bincount(y[split == ts.TRAIN],
+                                             minlength=len(classes)),
+                                 background=False),
+        should_stop=should_stop)
+    namer = classify.Classifier(classes, fitted.head, fitted.mean, fitted.std,
+                                v)
+    test = split == ts.TEST
+    scores = None
+    if test.any():
+        probs = namer.probabilities(torch, [stack[test][:, k]
+                                            for k in range(v)])
+        scores = namer_scores(probs, y[test], classes)
+    return namer, scores
 
 
 # -- scanning --------------------------------------------------------------------

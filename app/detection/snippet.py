@@ -159,10 +159,18 @@ class Resampled:
         if (self.out_width, self.out_height) == (self.width, self.height):
             part = crop[cy0 - ry0:cy1 - ry0, cx0 - rx0:cx1 - rx0]
         else:
+            # A pass across, then one down. Pillow's one call with a box
+            # comes out otherwise for some shapes (2026-12-09, Pillow 13: a
+            # 32 px square enlarged 1.25 times was up to 17 levels off the
+            # whole image's on a third of its pixels); a pass at a time
+            # matches the whole image's within 1.
             shrinking = self.fx * self.fy < 1.0
-            part = np.asarray(Image.fromarray(crop).resize(
-                size, Image.BOX if shrinking else Image.BICUBIC,
-                box=(bx0 - rx0, by0 - ry0, bx1 - rx0, by1 - ry0)))
+            how = Image.BOX if shrinking else Image.BICUBIC
+            rows = crop.shape[0]
+            across = Image.fromarray(crop).resize(
+                (size[0], rows), how, box=(bx0 - rx0, 0, bx1 - rx0, rows))
+            part = np.asarray(across.resize(
+                size, how, box=(0, by0 - ry0, size[0], by1 - ry0)))
         pad = ((cy0 - oy0, oy0 + oh - cy1), (cx0 - ox0, ox0 + ow - cx1),
                (0, 0))
         if any(p for axis in pad for p in axis):

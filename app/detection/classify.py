@@ -25,12 +25,9 @@ from __future__ import annotations
 import numpy as np
 
 from .features import pooled_chips
-from .train import Stopped, _fit
 
 NET_PX = 224                    # what the network sees (see above)
 VIEWS = 8
-PER_CLASS = 300                 # labels of a class learnt from at most
-NAMER_STEPS = 1500
 
 
 def _views(chips: np.ndarray, views: int) -> list[np.ndarray]:
@@ -73,64 +70,6 @@ class Classifier:
             return np.zeros((0, len(self.classes)), np.float32)
         return self.probabilities(torch, describe(torch, trunk, chips,
                                                   self.views, self.net_px))
-
-
-def label_chips(sources, classes, spec, rng, per_class: int = PER_CLASS,
-                progress=None, should_stop=None):
-    """(chips, targets, source index of each): the snippets of the taught
-    labels, at most ``per_class`` of a class (taken at random), read
-    image by image."""
-    index = {name: i for i, name in enumerate(classes)}
-    by_class: dict = {}
-    for s, source in enumerate(sources):
-        for k, (_x, _y, name) in enumerate(source.objects):
-            if name in index:
-                by_class.setdefault(name, []).append((s, k))
-    chosen = []
-    for name in classes:
-        items = by_class.get(name, [])
-        if len(items) > per_class:
-            picks = rng.choice(len(items), per_class, replace=False)
-            items = [items[i] for i in sorted(picks)]
-        chosen += items
-    by_source: dict = {}
-    for s, k in chosen:
-        by_source.setdefault(s, []).append(k)
-    chips, targets, owners = [], [], []
-    done = 0
-    for s, ks in by_source.items():
-        if should_stop is not None and should_stop():
-            raise Stopped()
-        source = sources[s]
-        if progress is not None:
-            progress(f"Reading snippets of {source.name}", done, len(chosen))
-        done += len(ks)
-        try:
-            with source.resampled() as reader:
-                cut = reader.chips([source.objects[k][0] for k in ks],
-                                   [source.objects[k][1] for k in ks],
-                                   spec.pixels)
-        except Exception:  # noqa: BLE001 - an unreadable image is left out
-            continue
-        chips.append(cut)
-        targets += [index[source.objects[k][2]] for k in ks]
-        owners += [s] * len(ks)
-    if not chips:
-        return (np.zeros((0, spec.pixels, spec.pixels, 3), np.uint8),
-                np.zeros(0, np.int64), np.zeros(0, np.int64))
-    return (np.concatenate(chips), np.asarray(targets, np.int64),
-            np.asarray(owners, np.int64))
-
-
-def fit_classifier(torch, described: list[np.ndarray], targets: np.ndarray,
-                   classes, views: int, net_px: int = NET_PX, seed: int = 0,
-                   should_stop=None) -> Classifier:
-    """From each label's views (describe) - every view an example."""
-    X = np.concatenate(described)
-    y = np.tile(targets, len(described))
-    head, mean, std = _fit(torch, X, y, len(classes), seed,
-                           steps=NAMER_STEPS, should_stop=should_stop)
-    return Classifier(classes, head, mean, std, views, net_px)
 
 
 def name_proposals(torch, trunk, classifier: Classifier, reader, proposals,

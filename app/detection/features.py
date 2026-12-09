@@ -135,10 +135,12 @@ def pooled_at(cells: np.ndarray, size: float, xs, ys) -> np.ndarray:
 @dataclass
 class Tile:
     """The cells of one rectangle of a resampled picture: cells[0, 0]'s
-    corner is resampled pixel (ox, oy)."""
+    corner is resampled pixel (ox, oy). ``rgb`` is the picture they were
+    made from, when kept."""
     ox: int
     oy: int
     cells: np.ndarray
+    rgb: "np.ndarray | None" = None
 
     def pooled(self, size: float, xs, ys) -> np.ndarray:
         """pooled_at for places in the resampled picture's pixels."""
@@ -146,15 +148,27 @@ class Tile:
                          np.asarray(xs, np.float64) - self.ox,
                          np.asarray(ys, np.float64) - self.oy)
 
+    def chips(self, size: int, xs, ys) -> np.ndarray:
+        """(n, size, size, 3) uint8: the snippets centred at the places
+        (resampled pixels), cut from the kept picture as
+        snippet.Resampled.chips cuts them from the whole one."""
+        out = np.empty((len(xs), size, size, 3), np.uint8)
+        for i, (x, y) in enumerate(zip(xs, ys)):
+            left = int(round(float(x) - size / 2.0)) - self.ox
+            top = int(round(float(y) - size / 2.0)) - self.oy
+            out[i] = self.rgb[top:top + size, left:left + size]
+        return out
+
 
 def tile_cells(torch, trunk, reader, x0: float, y0: float, x1: float,
-               y1: float, size: float, half: bool = False) -> "Tile | None":
+               y1: float, size: float, half: bool = False,
+               keep_rgb: bool = False) -> "Tile | None":
     """The cells snippets of ``size`` px centred anywhere in the resampled
     rectangle [x0, x1) x [y0, y1) need, read through ``reader``
     (snippet.Resampled) with CONTEXT px of picture beyond them, aligned
     to the cell grid of the whole picture. None where it is all black
     (no data): nothing is there to find. ``half`` keeps them as float16,
-    for a trainer holding many."""
+    for a trainer holding many; ``keep_rgb`` keeps the picture."""
     reach = size / 2.0 + CONTEXT
     ox0 = int(math.floor((x0 - reach) / CELL)) * CELL
     oy0 = int(math.floor((y0 - reach) / CELL)) * CELL
@@ -165,7 +179,47 @@ def tile_cells(torch, trunk, reader, x0: float, y0: float, x1: float,
         return None
     cells = feature_map(torch, trunk, rgb, tile=max(rgb.shape[:2]) + CELL,
                         margin=0)
-    return Tile(ox0, oy0, cells.astype(np.float16) if half else cells)
+    return Tile(ox0, oy0, cells.astype(np.float16) if half else cells,
+                rgb if keep_rgb else None)
+
+
+PLACE_CORE = 512                # places read together, a square this wide
+
+
+def read_places(torch, trunk, reader, rxs, rys, size: int,
+                core: float = PLACE_CORE, should_stop=None):
+    """(snippets, descriptions, read) of the places (rxs[i], rys[i]) in the
+    resampled picture: each snippet as Resampled.chips cuts it, (n, size,
+    size, 3) uint8, and its description as the scan computes it - the
+    cells round it, with their context, pooled - (n, 512) float32. The
+    places are read in squares of ``core`` shared by those inside, so a
+    cluster costs one run of the network. ``read`` is False for a place
+    on no data (all black round it), whose rows are zeros."""
+    rxs = np.asarray(rxs, np.float64)
+    rys = np.asarray(rys, np.float64)
+    n = len(rxs)
+    chips = np.zeros((n, size, size, 3), np.uint8)
+    described = np.zeros((n, FEATURES), np.float32)
+    read = np.zeros(n, bool)
+    done = np.zeros(n, bool)
+    for i in np.lexsort((rxs, rys)):
+        if done[i]:
+            continue
+        if should_stop is not None and should_stop():
+            from .train import Stopped
+            raise Stopped()
+        x0, y0 = rxs[i] - core / 2.0, rys[i] - core / 2.0
+        inside = np.flatnonzero((~done) & (rxs >= x0) & (rxs < x0 + core)
+                                & (rys >= y0) & (rys < y0 + core))
+        done[inside] = True
+        tile = tile_cells(torch, trunk, reader, x0, y0, x0 + core,
+                          y0 + core, size, keep_rgb=True)
+        if tile is None:
+            continue
+        described[inside] = tile.pooled(size, rxs[inside], rys[inside])
+        chips[inside] = tile.chips(size, rxs[inside], rys[inside])
+        read[inside] = True
+    return chips, described, read
 
 
 def pooled_chips(torch, trunk, chips: np.ndarray, net_px: int = 0,

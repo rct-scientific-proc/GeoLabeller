@@ -34,30 +34,37 @@ removed in 2.11.3.
 |---|---|---|
 | The square | `snippet.py` | Metres per pixel from the image's recorded ground size. The image is resampled so that the square is `pixels` across, a rectangle at a time (averaged when shrinking, bicubic when enlarging, from full resolution, mirrored past the edges), drawn as the app draws it (Display Settings: bands, stretch, gamma). A rectangle read alone equals the same rectangle of the whole resampled image. |
 | Descriptions | `features.py` | ResNet18 without its pooling and last layer runs over a tile of the resampled image, with a margin of half a snippet plus 128 px round it. That gives 512 numbers per 32 px cell. A snippet anywhere is the average of the cells it covers, weighted by how much of each it covers. An all-black tile (no data) is background without running the network. |
-| Training | `train.py` | It reads 512 px squares round the labels and ignored places, plus 2 random squares of each fully labelled image (at most 600 and 300). Labels give the examples of their class: the label's place and 8 places a little either side of it. Places more than half a snippet from every label are background: 40 a square, more when there are few squares (3000 in all). Ignored places are background. After a first fit, whatever the head is surest of away from every label goes back in as background (hard negatives, 15 a square), and it is fitted again. The head is 512 -> 256 -> classes + background, with class weights balanced (square-rooted); each feature is divided by its spread, never less than a tenth of the typical one. |
+| Training set | `trainingset.py`, `update.py` | An HDF5 file in MIC's format (Ryan, 2026-12-09), beside the project for each square and snippet size (`<project>.training-24m-100px.h5`) unless another is chosen. A row is a snippet at the square's size in metres, resampled to the snippet size, with its class (hard negatives `hard_negative`, last), its split (0 train, 1 validate, 2 test), `removed`, and its description as the scan computes one (the cells round the place, with their context, pooled). Rows are: every label's; ground more than half a snippet from every label on fully labelled images (background), up to `ratio` x the labels, cut in 512 px squares and shared out by area; ignored proposals; the detector's own mistakes (mining). An update compares the file with the project: a label moved, re-classed or deleted marks its row removed and gets a new one; a change of Display Settings or ground size cuts the image's rows again. New rows are split at random, every class near the shares (70 / 15 / 15), a linked object's views together. The row count is written last, so an update cut short leaves the file as it was. |
+| Training | `train.py`, `session.py` | The rows of the classes taught, and at most `ratio` hard negatives a label in each split (the ignored places first, then mistakes up to half, then background). The head (512 -> 256 -> classes + background) learns on the train split with the focal loss (gamma 2; background alpha 0.25; each class weighted by its effective number, Cui et al. 2019), in batches of `batch`, epoch by epoch; the epoch with the best validation loss is kept, stopping after 10 without a better one. Then `mining` rounds: up to 20 fully labelled images are scanned and the places it is at least 0.2 sure of away from every label (at most 100 an image) go into the file as mistakes, and it learns again. Scored on the test split. Each feature is divided by its spread, never less than a tenth of the typical one. |
 | Scan | `scan.py` | 2048 px tiles. Places a sixth of a snippet apart. Something-is-here = 1 - P(background). It keeps local peaks above the threshold, no two within half a snippet, each placed at the weighted centre of its 3 x 3. Small tiles give exactly what one big tile gives. |
-| Second look | `classify.py` | Names each proposal's class again from its own snippet, cut exactly and enlarged (224 px). The whole of ResNet18 runs on it, over 1, 2 or 8 views, and a head trained the same way on the labels' snippets (300 a class at most) reads the result. |
+| Second look | `classify.py` | Names each proposal's class again from its own snippet, cut exactly and enlarged (224 px). The whole of ResNet18 runs on it, over 1, 2 or 8 views, and a head trained with the focal loss on the labels' snippets (500 a class at most, their eight views cached in the training set) reads the result. |
 | Scoring | `evaluate.py` | A proposal finds an object within its radius, surest first. It reports average precision, recall and precision at thresholds, false alarms per image (and how many of them were on decoys), and whether the class was right. |
-| The detector | `model.py` | Both heads, their spreads, the settings, the check's scores and what it learnt from, in one file (`torch.save`, read with `weights_only`). |
+| The detector | `model.py` | Both heads, their spreads, the settings, the test split's scores, the training set it learnt from and a fingerprint of the labels, in one file (`torch.save`, read with `weights_only`); format 2, format 1 still read. Save / Load Weights write and read one anywhere. |
 | The proposals | `detections.py` | The file beside the project, in Model Review's format, written by the keep rule (in the app section). Also reads which labels came from proposals and where Ignore was said. |
-| The jobs | `session.py` | What the project gives to learn from and to look at (the rules in the app section), and the training and scanning jobs the window runs on its thread. |
+| The jobs | `session.py` | What the project gives to look at, which rows of the training set a training takes, the mining of mistakes, the test split's scores, and the training, update and scanning jobs the window runs on its thread. |
 | The window | `window.py` | Labels > Find Objects... (the app section). |
 
-`tests/test_detection.py` (51 tests) tests the engine. It covers the
-scale from metres, a resampled rectangle against the whole, mirroring,
-16-bit drawing, chips, pooling at the edges, peaks, tiles not changing
-the scan, scoring, what a training learns from, the squares it reads,
-the spread floor and the negatives a square, the proposals file's keep
-rule (Find Candidates' hunt tests, ported), the notes, the detector file
-read back, and, with ResNet18's weights present, a train-and-scan across
-two resolutions (~20 s). `tests/test_find_objects_window.py` (30 tests)
-covers the window and its main-window part with stand-ins for the
-engine; twelve mutations of the window and the wiring are each caught.
+`tests/test_detection.py` (47 tests) tests the engine: the scale from
+metres, a resampled rectangle against the whole (with the Pillow fault
+below), mirroring, 16-bit drawing, chips, pooling at the edges, a
+training row read as the scan and the chips see it, peaks, tiles not
+changing the scan, scoring, what a run looks at, the settings, the
+spread floor, the proposals file's keep rule (Find Candidates' hunt
+tests, ported), the notes, the detector file read back (format 1 too),
+and, with ResNet18's weights present, a train-and-scan across two
+resolutions through the training set (~40 s).
+`tests/test_training_set.py` (39 tests) covers the file (MIC's format,
+read by MIC's own `validate_h5` when the MIC repository is beside this
+one), the update's rules, the split, which rows a training takes, the
+focal loss and early stopping, the scores and the mining; 23 mutations of
+those rules are each caught. `tests/test_find_objects_window.py` (42
+tests) covers the window and its main-window part with stand-ins for the
+engine.
 
-`research/detect_check.py <project>` runs the whole loop. It trains on the
-labelled images, checks itself on held-back labelled images (`--check`),
-scans the unlabelled ones, scores them against `--truth` when given, and
-writes `--review`.
+`research/detect_check.py <project>` runs the whole loop as the window
+does: updates the training set (`--set`, default beside the project),
+trains, scores on the test split, scans the unlabelled images, scores
+them against `--truth` when given, and writes `--review`.
 
 ## Results
 
@@ -180,13 +187,63 @@ The misses that remain are rings on the image at 0.8 m: enlarged 3.2
 times against the training's 2, they are blurrier. Imagery of mixed
 sharpness is what a blur augmentation in training would address (Next).
 
+### The training set on the same set (2026-12-09, Ryan's redesign)
+
+First an experiment (scratchpad `chip_experiment.py`, `chip_experiment2.py`)
+on what a row of the file should hold: each label once, 10 x as many
+random background places on the fully labelled images, split 70 / 15 /
+15 at random, MIC's focal loss, the blind scan on the 20 unlabelled
+images (24 m / 100 px, scan's class):
+
+| Each row described as | AP | Recall | Precision | False/image |
+|---|---|---|---|---|
+| A: the snippet alone through ResNet18 | 0.657 | 75.0% | 9.8% | 207 |
+| C: the snippet with a margin round it | 0.801 | 89.7% | 12.8% | 183 |
+| D: the scan's own description (cells round it, with context) | 0.937 | 98.8% | 71.0% | 12.1 |
+| D, 1 mining round (407 mistakes added) | **0.960** | 98.8% | 74.6% | 10.1 |
+| D, 2 mining rounds (304 more) | 0.947 | 95.0% | 84.2% | 5.35 |
+
+The head must learn from the description the scan will show it, so a
+row keeps that description beside its snippet. Mining helps, and
+mistakes kept in the file build up over trainings.
+
+Then the app's own pipeline (`research/detect_check.py`, 24 m / 100 px,
+8 views, 1 mining round, ratio 10, batch 64; the training set cut from
+nothing):
+
+| Run | AP | Recall | Precision | False/image | Class right |
+|---|---|---|---|---|---|
+| Before (tiles, cross-entropy, check) | 0.852 | 85.8% | 85.1% | 4.50 | 73% (2 views) |
+| The training set | **0.951** | **95.8%** | 85.6% | 4.85 | 65% (8 views) |
+
+- At 0.9 it finds 75% with 97% precision (0.70 false a image).
+- Cutting the set: 6,606 rows (600 labels, 6,006 background), 129 MB
+  (about 18 KB a row), ~10 min with another run beside it; a second
+  update finds nothing to do. Training on the cached set: seconds a
+  fit; mining scans 20 images (~3 min); the second look's eight views
+  of 600 labels ~1 min, cached.
+- The test split's own scores (snippets, not images): found 93% of its
+  90 labels, took 3% of its 900 hard negatives for objects, AP 0.94.
+- Through the window (real platform, off screen) on that set: Train
+  167 s with the test suite running beside it (the set up to date, 16
+  mistakes added; test split 94% found, AP 0.93, the second look 79%
+  with 2 views); Save Weights and Load Weights round-trip. The window
+  grows when its text would be cut short (it opened at 560 x 640).
+- Class right fell with 8 views on this upright set, not with the
+  redesign: on the cached views (scratchpad `namer_check.py`) the
+  second look names 78-80% of the test split right with 2 views, focal
+  or the old cross-entropy alike, and 58-61% with 8 (the old trainer
+  61-66%). Keep 8 for overhead imagery, where objects lie at any angle.
+
 ### Recommended defaults (from this set)
 
 - **Square:** about 1.5 x the largest object's length. **Snippet:**
   100 px. Then check that an object comes out at 60 px or more, and
   raise the pixels if not, at a cost of time.
-- **Mining:** 1 round. **Threshold:** 0.5, which gave about 88%
-  precision and 86% recall.
+- **Mining:** 1 round (2 for fewer false places, at some recall).
+  **Threshold:** 0.5, which gave 86% precision and 96% recall.
+- **Training set:** split 70 / 15 / 15, 10 hard negatives a label at
+  most, batch 64, 100 epochs at most (early stopping ends it at 10-20).
 - **Second look:** on, 224 px; 8 views for overhead imagery (2 on this
   upright test set).
 
@@ -210,13 +267,37 @@ Decisions I made building it. Each is easy to change.
    - Rejected labels (Snippet Editor Review) are neither object nor
      background.
    - Classes need at least 10 labels; any class can be unticked.
-3. **It reads windows, not whole images.** Training reads squares
-   round the labels plus some random background squares, capped in
-   number. A scan reads the image in tiles. Either way, memory stays
-   bounded on a 20,000 px image.
-4. **The check comes first:** a quarter of the fully labelled images
-   (from 4; at most 6 scanned) are held back. The window shows the
-   scores, then trains on everything.
+3. **It learns from a training set** (Ryan, 2026-12-09: "Gather all the
+   tp labels at the meter size and resampled snippet size. Then
+   partition, randomly, ... into a train validate and test set. ... grab
+   sections from labelled images that are not labelled and add them to
+   a hard negative class ... Allow the max hard negative ratio ... split
+   percentages, default 70 15 15. Use a modern focal loss ... allow the
+   batch size to be set ... a training h5 file that caches the snippets
+   ... can grow as more labels are added ... save the resulting weights
+   for quickly using later.") The window has the file (Choose... /
+   Default / Update), the split shares, the hard negatives a label at
+   most, the batch, the epochs at most and the mining rounds; Train
+   updates the file first; Save Weights... / Load Weights... write and
+   read a trained detector anywhere. Choices I made:
+   - one default file a square and snippet size, so trying another
+     square does not throw away the first's snippets;
+   - a row's split never changes once given (new rows top each class up
+     to the shares), so the test split stays unseen across trainings;
+   - a linked object's views go to one split (otherwise the test split
+     would hold views of objects it learnt from);
+   - background is cut at `ratio` x the labels; lowering the ratio later
+     takes fewer at training, it does not delete any;
+   - mistakes found by mining stay in the file and build up over
+     trainings, as Ryan's "grows" asks; at training they take at most
+     half the hard negatives (more when background runs short).
+   This replaces the held-back check (whole images kept back): the test
+   split scores the snippets, which is quicker but says nothing of false
+   places per image - `research/detect_check.py --truth` still does.
+4. **It reads windows, not whole images.** An update reads squares round
+   the rows it adds; a scan reads the image in tiles. Either way, memory
+   stays bounded on a 20,000 px image. The snippet in the file is cut
+   from the square read for its description.
 5. **The trained detector is kept beside the project**
    (`<project>.detector.pt`) and reloaded with the window. The window
    says when the labels have changed since it was trained.
@@ -244,7 +325,13 @@ Decisions I made building it. Each is easy to change.
 - Run it on real imagery with real labels: CIFAR is the only real test
   so far.
 - Scan speed: about 7 s for a 1600 x 1600 image resampled to 2500 px.
-  Larger tiles cut the overlap where memory allows.
+  Larger tiles cut the overlap where memory allows. Mining scans up to
+  20 fully labelled images a round, so it costs as much as a run on 20.
+- The training set's size on disk: a background row is a 100 px
+  snippet and its description (1 KB); at 20 x the labels a project of
+  10,000 labels holds 200,000 rows. Not built: a "Split Again", and a
+  way to drop the removed rows from the file (dropping rows renumbers
+  them, and the second look's table points at rows by number).
 - At release: a How-To chapter, and the release notes.
 - Slim, after Ryan has tried the Python version: export the trunk with
   dynamic height and width (models/make_resnet18_features.py exports
