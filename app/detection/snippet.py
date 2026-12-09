@@ -156,7 +156,10 @@ class Resampled:
         is the whole image mirrored, as numpy's "symmetric" padding of it
         would be: the edge pixel twice, then the image backwards, and so
         on. (2026-12-09: a rectangle wholly outside was one pixel spread
-        over it, and one mostly outside mirrored only the part it read.)"""
+        over it, and one mostly outside mirrored only the part it read.)
+        A rectangle of no width or height is an empty array."""
+        if ow <= 0 or oh <= 0:
+            return np.zeros((max(oh, 0), max(ow, 0), 3), np.uint8)
         if (ox0 >= 0 and oy0 >= 0 and ox0 + ow <= self.out_width
                 and oy0 + oh <= self.out_height):
             return self._inside(ox0, oy0, ow, oh)
