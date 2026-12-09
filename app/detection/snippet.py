@@ -12,8 +12,9 @@ The resampled image is never made whole - a 20,000 px image enlarged would
 be gigabytes - but read a rectangle at a time (``Resampled.read``): the
 original pixels under it are read, drawn the way the group's Display
 Settings draw them (as Model Review's chips are), and resampled, averaged
-when shrinking and bicubic when enlarging. A rectangle comes out as it
-would have been cut from the whole resampled image.
+along an axis that shrinks and bicubic along one that enlarges. A
+rectangle comes out as it would have been cut from the whole resampled
+image.
 """
 from __future__ import annotations
 
@@ -55,6 +56,16 @@ def scale_of(image, spec: SnippetSpec) -> tuple[float, float] | None:
         return None
     return (spec.pixels * per_pixel[0] / spec.metres,
             spec.pixels * per_pixel[1] / spec.metres)
+
+
+def _filter(factor: float):
+    """Averaged along an axis that shrinks, bicubic along one that
+    enlarges (or stays). Pillow's box takes the original pixels whose
+    centres fall in a resampled pixel: a centre exactly on the line
+    between two goes to either by rounding, so there a rectangle can
+    differ from the whole image by one original row or column."""
+    from PIL import Image
+    return Image.BOX if factor < 1.0 else Image.BICUBIC
 
 
 def resampled_size(width: int, height: int, scale) -> tuple[int, int]:
@@ -163,14 +174,17 @@ class Resampled:
             # comes out otherwise for some shapes (2026-12-09, Pillow 13: a
             # 32 px square enlarged 1.25 times was up to 17 levels off the
             # whole image's on a third of its pixels); a pass at a time
-            # matches the whole image's within 1.
-            shrinking = self.fx * self.fy < 1.0
-            how = Image.BOX if shrinking else Image.BICUBIC
+            # matches the whole image's within 1. Each pass has its own
+            # filter: one chosen by fx * fy put bicubic on an axis that
+            # shrinks when the other enlarged more (degree pixels away from
+            # the equator), reaching past the margin (2026-12-09).
             rows = crop.shape[0]
             across = Image.fromarray(crop).resize(
-                (size[0], rows), how, box=(bx0 - rx0, 0, bx1 - rx0, rows))
+                (size[0], rows), _filter(self.fx),
+                box=(bx0 - rx0, 0, bx1 - rx0, rows))
             part = np.asarray(across.resize(
-                size, how, box=(0, by0 - ry0, size[0], by1 - ry0)))
+                size, _filter(self.fy),
+                box=(0, by0 - ry0, size[0], by1 - ry0)))
         pad = ((cy0 - oy0, oy0 + oh - cy1), (cx0 - ox0, ox0 + ow - cx1),
                (0, 0))
         if any(p for axis in pad for p in axis):
