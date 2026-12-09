@@ -450,9 +450,9 @@ def _refuse(rows, images, features, pixels: int) -> None:
             raise ValueError("a row without a class")
         if (r.kind == LABEL) == (r.class_name == HARD_NEGATIVE):
             raise ValueError(
-                f"a {KIND_NAMES[r.kind]} row of class {r.class_name!r}: "
-                f"labels have their own classes, every other row is a "
-                f"{HARD_NEGATIVE}")
+                f"{r.class_name!r} is not a class for {KIND_NAMES[r.kind]} "
+                f"rows: labels have their own classes, every other row is "
+                f"a {HARD_NEGATIVE}")
     k = len(rows)
     if np.shape(images) != (k, pixels, pixels, 3):
         raise ValueError(f"{k} rows need {k} snippets of {pixels} px, not "
