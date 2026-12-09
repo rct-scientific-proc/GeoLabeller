@@ -32,8 +32,10 @@ python main.py
 
 **Optional, source runs only**: Model Review's *Train on verdicts* (a small
 PyTorch classifier that suggests a class for the chips still to look at)
-needs PyTorch, which the installer leaves out. Pick the build for the
-machine:
+needs PyTorch, which the installer leaves out. So does *Labels > Find
+Objects...*, a detector trained on the project's labels that proposes
+objects on the images nobody has labelled yet, to check in Model Review.
+Pick the build for the machine:
 
 ```bash
 # CPU, any machine (about 125 MB)

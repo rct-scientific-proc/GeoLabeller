@@ -79,6 +79,8 @@ from .model_review.window import ModelReviewWindow
 from .model_review.learner import checked as learning_checked
 from .confidence_review.ratings import SUGGESTED_KEY
 from .confidence_review.window import SuggestWindow
+from .detection.window import FindObjectsWindow
+from .model_review.ledger import OUTCOME_KEY
 from .relocate import (RelocateImagesDialog, RemoveMissingImagesDialog,
                        missing_images, silently_resolve)
 from .snippet_editor import SnippetEditor
@@ -528,6 +530,7 @@ class MainWindow(QMainWindow):
         # The suggested-ratings window (2.11.0), while it is open.
         self._confidence_suggest = None
         self._cleaner = None            # Labels > Clean Close Labels...
+        self._find_objects = None       # Labels > Find Objects... (2026-12-09)
         # View > Hover Snippet (app/hover_snippet, 2.9.2): the window,
         # the loader that reads for it, and the label it is wanted for.
         self._hover_popup = None
@@ -824,6 +827,8 @@ class MainWindow(QMainWindow):
         self.canvas.labels_linked.connect(self._on_labels_linked)
         self.canvas.label_unlinked.connect(self._on_label_unlinked)
         self.canvas.object_cycle_requested.connect(self._start_object_cycle)
+        self.canvas.find_objects_near_requested.connect(
+            self._find_objects_near)
         self.canvas.label_describe_requested.connect(self._describe_label)
         self.canvas.label_group_id_requested.connect(self._edit_group_id)
         self.canvas.label_class_change_requested.connect(
@@ -1068,6 +1073,16 @@ class MainWindow(QMainWindow):
             "a JSON file, imported as labels")
         review_action.triggered.connect(self._open_model_review)
         labels_menu.addAction(review_action)
+
+        # Find Objects: a detector trained on the project's labels proposes
+        # objects on the images nobody has labelled, checked in Model
+        # Review (app/detection, 2026-12-09)
+        find_action = QAction("Find &Objects...", self)
+        find_action.setStatusTip(
+            "Train a detector on your labels and let it propose objects on "
+            "the images not yet labelled, to check in Model Review")
+        find_action.triggered.connect(self._open_find_objects)
+        labels_menu.addAction(find_action)
 
         # Two labels within a few pixels on one image, looked at side by
         # side and thinned (app/close_labels, 2.9.2)
@@ -1633,6 +1648,8 @@ class MainWindow(QMainWindow):
         # mode included. Only a detour through a non-cycle mode used to
         # park, so C straight to V and back lost the C place.
         self._suspend_cycle()
+        # Find Objects' rings belong to the image a cycle showed.
+        self.canvas.clear_proposal_markers()
         if left in CYCLE_MODES:
             # Its status line describes a mode that is over: "Waterfall: 5
             # images - hold Space to glide" used to sit there in Pan mode.
@@ -1942,6 +1959,7 @@ class MainWindow(QMainWindow):
             if view is not None:
                 self.canvas.prefer_label(view)
         self._cycle_zoom_to(layer_id)
+        self._find_objects_image_shown(layer)
 
     def _cycle_zoom_to(self, layer_id: str):
         """Zoom to a cycled layer - to its first stop when it has stops
@@ -5452,6 +5470,7 @@ class MainWindow(QMainWindow):
         self._close_display_dialog()
         self._close_model_review()
         self._close_cleaner()
+        self._close_find_objects()
         self._history.clear()
         self.project = LabelProject()
         self._project_path = None
@@ -5600,6 +5619,7 @@ class MainWindow(QMainWindow):
             self._close_display_dialog()
             self._close_model_review()
             self._close_cleaner()
+            self._close_find_objects()
             self._history.clear()
             # Taken before the read: a save from elsewhere during it must
             # not pass for what this window opened (see _changed_on_disk).
@@ -5879,6 +5899,7 @@ class MainWindow(QMainWindow):
         self._close_display_dialog()
         self._close_model_review()
         self._close_cleaner()
+        self._close_find_objects()
         self._project_path = None
         self._restore_from_recovery(path)
 
@@ -6416,6 +6437,133 @@ class MainWindow(QMainWindow):
         if window is not None:
             window.close()
             window.deleteLater()
+
+    # ------------------------------------------------------------------
+    # Find Objects (app/detection, 2026-12-09): a detector trained on the
+    # project's labels proposes objects on the images nobody has
+    # labelled; Model Review checks them
+    # ------------------------------------------------------------------
+
+    def _open_find_objects(self):
+        """Labels > Find Objects...: the detector's window."""
+        if self._find_objects is None:
+            window = self._find_objects = FindObjectsWindow(
+                lambda: self.project, lambda: self._project_path,
+                self._selected_group_images, self)
+            window.open_review.connect(self._open_review_file)
+            window.proposals_shown.connect(self._show_proposals)
+            window.cycling_changed.connect(self._on_find_cycling)
+            window.closed.connect(self._find_objects_closed)
+        self._find_objects.show()
+        self._find_objects.raise_()
+        self._find_objects.activateWindow()
+
+    def _find_objects_closed(self):
+        """Closed: its rings go with it; the next one is new."""
+        window, self._find_objects = self._find_objects, None
+        self.canvas.clear_proposal_markers()
+        if window is not None:
+            window.deleteLater()
+
+    def _close_find_objects(self):
+        """The project is being replaced, or the app closed: the window
+        goes, its work stopped (or left to finish alone)."""
+        window = self._find_objects
+        if window is not None:
+            window.close()          # -> _find_objects_closed
+
+    def _selected_group_images(self) -> list:
+        """The project images of the selected group (a group's sub-groups
+        included), each once."""
+        images, seen = [], set()
+        for layer_id in self.layer_panel.get_all_layers_in_selected_group():
+            layer = self.canvas.get_layer(layer_id)
+            image = (self._project_image_for(layer.file_path)
+                     if layer is not None else None)
+            if image is not None and id(image) not in seen:
+                seen.add(id(image))
+                images.append(image)
+        return images
+
+    def _open_review_file(self, path: str):
+        """A run's proposals: Model Review opens them."""
+        self._open_model_review()
+        self._model_review.open_file(path)
+
+    def _find_objects_near(self, label_id: int):
+        """A label's right-click > Find Objects on Images Here."""
+        image, label = self.project.get_label_by_id(label_id)
+        if image is None or label is None:
+            return
+        self._open_find_objects()
+        self._find_objects.run_near(image, label)
+
+    def _cycle_image_path(self, index: int) -> "str | None":
+        """The project path of the cycle's ``index``-th image, or None."""
+        if not 0 <= index < len(self._cycle_layers):
+            return None
+        layer = self.canvas.get_layer(self._cycle_layers[index])
+        image = (self._project_image_for(layer.file_path)
+                 if layer is not None else None)
+        return image.path if image is not None else None
+
+    def _find_objects_image_shown(self, layer):
+        """A cycle stepped onto ``layer``: with Find Objects looking while
+        cycling, its rings are this image's, and the image is looked at
+        (then the next one the cycle will show)."""
+        self.canvas.clear_proposal_markers()
+        window = self._find_objects
+        if (window is None or not window.cycling_on()
+                or self.canvas._mode == CanvasMode.WATERFALL):
+            return
+        image = self._project_image_for(layer.file_path)
+        if image is None:
+            return
+        ahead = self._cycle_image_path(self._cycle_index
+                                       + (self._cycle_direction or -1))
+        window.image_shown(image.path, ahead)
+
+    def _on_find_cycling(self, on: bool):
+        """Looking while cycling switched on or off."""
+        self.canvas.clear_proposal_markers()
+        if on and self.canvas._mode in STEP_CYCLE_MODES and self._cycle_shown:
+            layer = self.canvas.get_layer(self._cycle_shown)
+            if layer is not None:
+                self._find_objects_image_shown(layer)
+
+    def _show_proposals(self, path: str, records: list):
+        """Rings for the proposals on ``path``, if it is the image the
+        cycle shows; those a person answered (ignored, or made a label)
+        are left out."""
+        if (self.canvas._mode not in STEP_CYCLE_MODES
+                or self.canvas._mode == CanvasMode.WATERFALL
+                or self._cycle_shown is None):
+            return
+        layer = self.canvas.get_layer(self._cycle_shown)
+        image = (self._project_image_for(layer.file_path)
+                 if layer is not None else None)
+        if image is None or image.path != path:
+            return
+        entries = []
+        for record in records:
+            note = record.get(OUTCOME_KEY)
+            if isinstance(note, dict) and note.get("became"):
+                continue
+            try:
+                x, y = float(record["x"]), float(record["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            ground = image.pixel_to_latlon(x, y)
+            if ground is None:
+                ground = (0.0, 0.0)
+            score = record.get("score", 0.0)
+            entries.append({
+                "image_path": image.path, "image_name": image.name,
+                "image_group": image.group or "", "lat": ground[0],
+                "lon": ground[1], "x": x, "y": y,
+                "text": f"{record.get('class', '')} {float(score):.2f}"})
+        self.canvas.set_proposal_markers(entries)
+
 
     def _refresh_review(self):
         """The labels changed: the Model Review window's chips are
@@ -8902,6 +9050,7 @@ class MainWindow(QMainWindow):
         # So would the Model Review window, with verdicts nobody can import.
         self._close_model_review()
         self._close_cleaner()
+        self._close_find_objects()
         # The hover snippet is a window of its own too; and a read for
         # it still going has nobody to tell.
         self.canvas.end_hover()

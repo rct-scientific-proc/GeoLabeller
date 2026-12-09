@@ -2726,6 +2726,8 @@ class MapCanvas(QGraphicsView):
     # (label_id): step through the images this label's linked object is
     # on, starting at this label's (Object Cycle, 2026-11-19).
     object_cycle_requested = pyqtSignal(int)
+    # Labels > Find Objects (2026-12-09): the images round this label
+    find_objects_near_requested = pyqtSignal(int)     # label_id
 
     label_removed = pyqtSignal(int, str)
 
@@ -3015,6 +3017,8 @@ class MapCanvas(QGraphicsView):
         # Waypoint markers: waypoint_id -> (marker, name text). Parented to the
         # floating-origin group, so they ride along with every rebase.
         self._waypoint_items: dict = {}
+        # Find Objects' proposals for the image a cycle shows (2026-12-09)
+        self._proposal_items: list = []
         # User toggle from the waypoints panel.
         self._waypoints_visible = True
         # Suppressed while waterfall mode is active: the stacked images are raw
@@ -5971,34 +5975,8 @@ class MapCanvas(QGraphicsView):
         # stored in the one spelling every path-keyed index uses.
         image_path = canonical_path(image_path)
 
-        # Determine scene position based on whether layer is georeferenced.
-        # By path first: the label already knows which file it belongs to,
-        # and _path_to_layer answers in O(1). Resolving it by scanning every
-        # loaded layer for a matching name and group made a marker rebuild
-        # O(labels x layers) - about 7.5 s of pure scanning at 20k/20k, paid
-        # on every project open and every mode change. The scan remains as
-        # the fallback for a label whose image is not loaded under that path.
-        layer = None
-        layer_id = self._path_to_layer.get(image_path)
-        if layer_id is not None:
-            layer = self._layers.get(layer_id)
-        if layer is None:
-            layer = self._get_layer_by_name_and_group(image_name, image_group)
-        if layer and not layer.geo and pixel_x is not None and pixel_y is not None:
-            # Non-geo layer: compute scene position from pixel coords
-            # pixel_y=0 is top of image (north), increasing downward
-            west, _, _, north = layer.bounds
-            x = west + pixel_x * PIXEL_ZONE_SCALE
-            y = north - pixel_y * PIXEL_ZONE_SCALE
-        else:
-            # Geo layer: convert lat/lon to Web Mercator
-            x, y = self._wgs84_to_web_mercator(lon, lat)
-            if x < 0.0 and layer is not None and layer._wraps:
-                # On a layer across the 180 degree meridian, ground on
-                # the far side is drawn one world width east, past the
-                # scene's edge: the marker goes where the picture is
-                # (hunt M5, 2.10.2).
-                x += WORLD_WIDTH
+        x, y = self._marker_world_xy(image_path, image_name, image_group,
+                                     lon, lat, pixel_x, pixel_y)
 
         ellipse, text = self._make_label_marker_items(
             x, y, class_name, color, image_path, ring_color=ring_color)
@@ -6019,6 +5997,106 @@ class MapCanvas(QGraphicsView):
             self._set_brackets(ellipse, True)
         self._register_object(label_id, object_id)
         self._schedule_marker_pass()
+
+    def _marker_world_xy(self, image_path: str, image_name: str,
+                         image_group: str, lon: float, lat: float,
+                         pixel_x: "float | None",
+                         pixel_y: "float | None") -> tuple[float, float]:
+        """Where a marker for a place on an image goes, in world (x, y):
+        a label's (add_label_marker), or a proposal's."""
+        # Determine scene position based on whether layer is georeferenced.
+        # By path first: the label already knows which file it belongs to,
+        # and _path_to_layer answers in O(1). Resolving it by scanning every
+        # loaded layer for a matching name and group made a marker rebuild
+        # O(labels x layers) - about 7.5 s of pure scanning at 20k/20k, paid
+        # on every project open and every mode change. The scan remains as
+        # the fallback for a label whose image is not loaded under that path.
+        layer = None
+        layer_id = self._path_to_layer.get(image_path)
+        if layer_id is not None:
+            layer = self._layers.get(layer_id)
+        if layer is None:
+            layer = self._get_layer_by_name_and_group(image_name, image_group)
+        if layer and not layer.geo and pixel_x is not None and pixel_y is not None:
+            # Non-geo layer: compute scene position from pixel coords
+            # pixel_y=0 is top of image (north), increasing downward
+            west, _, _, north = layer.bounds
+            return (west + pixel_x * PIXEL_ZONE_SCALE,
+                    north - pixel_y * PIXEL_ZONE_SCALE)
+        # Geo layer: convert lat/lon to Web Mercator
+        x, y = self._wgs84_to_web_mercator(lon, lat)
+        if x < 0.0 and layer is not None and layer._wraps:
+            # On a layer across the 180 degree meridian, ground on
+            # the far side is drawn one world width east, past the
+            # scene's edge: the marker goes where the picture is
+            # (hunt M5, 2.10.2).
+            x += WORLD_WIDTH
+        return x, y
+
+    # ------------------------------------------------------------------
+    # Find Objects (app/detection, 2026-12-09): the proposals for the
+    # image a cycle shows, as dashed rings. They are not labels: they
+    # take no clicks, and labelling one is labelling as usual.
+    # ------------------------------------------------------------------
+
+    _PROPOSAL_COLOR = QColor(255, 255, 255)
+    _PROPOSAL_RADIUS = 13.0             # screen pixels
+
+    def set_proposal_markers(self, entries: list):
+        """Draw ``entries`` - dicts with image_path, image_name,
+        image_group, lon, lat, x, y (its image's pixels) and text -
+        replacing any drawn."""
+        self.clear_proposal_markers()
+        z = self._get_label_z_base() + 5
+        r = self._PROPOSAL_RADIUS
+        pen = QPen(self._PROPOSAL_COLOR, 2, Qt.DashLine)
+        pen.setCosmetic(True)
+        shadow = QPen(QColor(0, 0, 0), 4)
+        shadow.setCosmetic(True)
+        for entry in entries:
+            x, y = self._marker_world_xy(
+                canonical_path(entry["image_path"]), entry.get("image_name", ""),
+                entry.get("image_group", ""), entry["lon"], entry["lat"],
+                entry.get("x"), entry.get("y"))
+            for outline in (shadow, pen):
+                ring = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r,
+                                            self._overlay_group)
+                ring.setPen(outline)
+                ring.setBrush(QBrush(Qt.NoBrush))
+                ring.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+                ring.setAcceptedMouseButtons(Qt.NoButton)
+                ring.setZValue(z)
+                ring.setPos(x, -y)
+                self._proposal_items.append(ring)
+            # The caption as a label's (white, the caption font), over a
+            # black copy a pixel down and right to read on light ground.
+            # An outlined glyph at this size filled in: black smudges.
+            for colour, offset in ((QColor(0, 0, 0), 1.0),
+                                   (self._PROPOSAL_COLOR, 0.0)):
+                text = QGraphicsSimpleTextItem(str(entry.get("text", "")),
+                                               self._overlay_group)
+                text.setFont(self._caption_font)
+                text.setBrush(QBrush(colour))
+                text.setPen(QPen(Qt.NoPen))
+                text.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+                text.setAcceptedMouseButtons(Qt.NoButton)
+                text.setZValue(z)
+                text.setPos(x, -y)
+                text.setTransform(QTransform.fromTranslate(
+                    r + 3 + offset, -r + offset), True)
+                self._proposal_items.append(text)
+
+    def clear_proposal_markers(self):
+        items, self._proposal_items = self._proposal_items, []
+        for item in items:
+            if item.scene() is not None:
+                self._scene.removeItem(item)
+
+    _PROPOSAL_PARTS = 4                 # two rings, a caption and its shadow
+
+    def proposal_marker_count(self) -> int:
+        """Proposals drawn."""
+        return len(self._proposal_items) // self._PROPOSAL_PARTS
 
     # ------------------------------------------------------------------
     # View > Label Markers (2.9.2): one marker per linked object
@@ -6762,6 +6840,11 @@ class MapCanvas(QGraphicsView):
             export_object_action.setToolTip(
                 "Export the true-positive snippets for this object - every "
                 "image it was labelled in, or just the ones toggled on.")
+            find_near_action = menu.addAction("Find Objects on Images Here")
+            find_near_action.setToolTip(
+                "Run the trained detector (Labels > Find Objects...) on the "
+                "other images covering this place, and check what it finds "
+                "in Model Review.")
 
             move_action = menu.addAction("Move")
             move_action.setToolTip(
@@ -6794,6 +6877,8 @@ class MapCanvas(QGraphicsView):
                 self.enter_move_mode(label_id)
             elif action == export_object_action:
                 self.export_object_requested.emit(label_id)
+            elif action == find_near_action:
+                self.find_objects_near_requested.emit(label_id)
             elif action == describe_action:
                 self.label_describe_requested.emit(label_id)
             elif action == group_id_action:

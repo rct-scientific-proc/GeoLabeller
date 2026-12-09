@@ -1,19 +1,28 @@
-"""The square of ground the detector looks at.
+"""The square of ground the detector looks at, and reading it.
 
 Ryan, 2026-12-09: the user gives the square's side in metres, which is cut
 from the original pixels of the GeoTIFF and resampled to a fixed snippet
 size in pixels (say 100 x 100). Images of different resolutions then show
 the network an object of a given size on the ground at one size.
 
-A whole image is resampled by the same factor rather than each snippet on
-its own: a snippet of the resampled image is the same square of ground at
-the same size, and the network can run over the whole picture once.
+Each image is resampled by one factor (``scale_of``) rather than each
+snippet on its own: a snippet of the resampled image is the same square of
+ground at the same size, and the network can run over it in one piece.
+The resampled image is never made whole - a 20,000 px image enlarged would
+be gigabytes - but read a rectangle at a time (``Resampled.read``): the
+original pixels under it are read, drawn the way the group's Display
+Settings draw them (as Model Review's chips are), and resampled, averaged
+when shrinking and bicubic when enlarging. A rectangle comes out as it
+would have been cut from the whole resampled image.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
+
+RESAMPLE_MARGIN = 3             # original pixels read round a rectangle
 
 
 @dataclass(frozen=True)
@@ -48,47 +57,126 @@ def scale_of(image, spec: SnippetSpec) -> tuple[float, float] | None:
             spec.pixels * per_pixel[1] / spec.metres)
 
 
-def _stretch(data: np.ndarray) -> np.ndarray:
-    """Bands of any type to 0..255, each from its 2nd to 98th percentile."""
-    out = np.empty(data.shape, np.uint8)
-    for band in range(data.shape[0]):
-        values = data[band].astype(np.float64)
-        finite = values[np.isfinite(values)]
-        if finite.size == 0:
-            out[band] = 0
-            continue
-        low, high = np.percentile(finite, (2, 98))
-        scaled = (values - low) / (high - low if high > low else 1.0)
-        out[band] = np.clip(np.nan_to_num(scaled) * 255.0, 0, 255)
-    return out
+def resampled_size(width: int, height: int, scale) -> tuple[int, int]:
+    """The whole resampled image's size."""
+    return (max(1, int(round(width * scale[0]))),
+            max(1, int(round(height * scale[1]))))
 
 
-def read_scaled(path: str, scale: tuple[float, float]):
-    """The image's original pixels resampled by ``scale``.
+class Resampled:
+    """One image, resampled by ``scale``, read a rectangle at a time.
 
-    Returns (rgb, fx, fy): rgb is H x W x 3 uint8, and fx, fy are the exact
-    factors that a coordinate in original pixels (0 at the image's left
-    and top edges) is multiplied by to land in it. Shrinking averages the
-    pixels; enlarging interpolates them (bicubic).
-
-    Proof-of-concept reading: the first three bands, or the first band
-    three times, stretched if not 8-bit. The app's Display Settings are
-    not applied yet.
+    Use as a context manager: the file is opened once for every read.
+    ``display`` is the group's DisplaySettings (snapshot it on the GUI
+    thread; app.display_settings.for_image). ``fx``, ``fy`` are the exact
+    factors from original pixels to resampled ones (the rounded size over
+    the original size).
     """
-    import rasterio
-    from PIL import Image
 
-    with rasterio.open(path) as src:
-        indexes = [1, 2, 3] if src.count >= 3 else [1, 1, 1]
-        data = src.read(indexes)            # full resolution, no overviews
-    if data.dtype != np.uint8:
-        data = _stretch(data)
-    rgb = np.ascontiguousarray(data.transpose(1, 2, 0))
-    height, width = rgb.shape[:2]
-    out_w = max(1, int(round(width * scale[0])))
-    out_h = max(1, int(round(height * scale[1])))
-    if (out_w, out_h) != (width, height):
-        shrinking = out_w * out_h < width * height
-        rgb = np.asarray(Image.fromarray(rgb).resize(
-            (out_w, out_h), Image.BOX if shrinking else Image.BICUBIC))
-    return rgb, out_w / width, out_h / height
+    def __init__(self, path: str, scale, display=None):
+        self.path = str(path)
+        self.scale = (float(scale[0]), float(scale[1]))
+        self.display = display
+        self._src = None
+        self._context = None
+        self._scaling = None
+        self.width = self.height = 0            # original
+        self.out_width = self.out_height = 0    # resampled
+        self.fx = self.fy = 1.0
+
+    def __enter__(self):
+        from .. import display_settings, gdal_config
+        from ..snippets import cached_band_scaling
+        if self.display is None:
+            self.display = display_settings.for_image(self.path)
+        self._context = gdal_config.opened(self.path)
+        self._src = self._context.__enter__()
+        try:
+            self._scaling = cached_band_scaling(self._src,
+                                                self.display.stretch)
+            self.width, self.height = int(self._src.width), int(self._src.height)
+            self.out_width, self.out_height = resampled_size(
+                self.width, self.height, self.scale)
+            self.fx = self.out_width / self.width
+            self.fy = self.out_height / self.height
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        context, self._context, self._src = self._context, None, None
+        if context is not None:
+            context.__exit__(None, None, None)
+        return False
+
+    def to_resampled(self, x, y):
+        return (np.asarray(x, np.float64) * self.fx,
+                np.asarray(y, np.float64) * self.fy)
+
+    def original(self, x0: int, y0: int, w: int, h: int) -> np.ndarray:
+        """(h, w, 3) uint8 of original pixels, drawn the group's way;
+        black where there is no data (or the file fails a read)."""
+        from rasterio.windows import Window
+        from ..snippets import _display_window
+        try:
+            rgb = _display_window(self._src, Window(x0, y0, w, h),
+                                  self._scaling, self.display)
+        except Exception:  # noqa: BLE001 - a bad block reads as nothing
+            rgb = None
+        if rgb is None or rgb.shape[:2] != (h, w):
+            out = np.zeros((h, w, 3), np.uint8)
+            if rgb is not None:
+                hh, ww = min(h, rgb.shape[0]), min(w, rgb.shape[1])
+                out[:hh, :ww] = rgb[:hh, :ww, :3]
+            return out
+        return np.ascontiguousarray(rgb[:, :, :3])
+
+    def read(self, ox0: int, oy0: int, ow: int, oh: int) -> np.ndarray:
+        """(oh, ow, 3) uint8: the rectangle of the resampled image at
+        (ox0, oy0), as cut from the whole one. Beyond the image's edge it
+        is the picture mirrored (as the network's own padding of a whole
+        image would be)."""
+        from PIL import Image
+        cx0, cy0 = max(0, ox0), max(0, oy0)
+        cx1 = min(self.out_width, ox0 + ow)
+        cy1 = min(self.out_height, oy0 + oh)
+        if cx1 <= cx0 or cy1 <= cy0:
+            # Wholly outside: mirror what is nearest (a sliver of edge).
+            near_x = min(max(ox0, 0), self.out_width - 1)
+            near_y = min(max(oy0, 0), self.out_height - 1)
+            edge = self.read(near_x, near_y, 1, 1)
+            return np.broadcast_to(edge, (oh, ow, 3)).copy()
+        # The original pixels under it, with a margin for the filter.
+        bx0, bx1 = cx0 / self.fx, cx1 / self.fx
+        by0, by1 = cy0 / self.fy, cy1 / self.fy
+        rx0 = max(0, int(math.floor(bx0)) - RESAMPLE_MARGIN)
+        ry0 = max(0, int(math.floor(by0)) - RESAMPLE_MARGIN)
+        rx1 = min(self.width, int(math.ceil(bx1)) + RESAMPLE_MARGIN)
+        ry1 = min(self.height, int(math.ceil(by1)) + RESAMPLE_MARGIN)
+        crop = self.original(rx0, ry0, rx1 - rx0, ry1 - ry0)
+        size = (cx1 - cx0, cy1 - cy0)
+        if (self.out_width, self.out_height) == (self.width, self.height):
+            part = crop[cy0 - ry0:cy1 - ry0, cx0 - rx0:cx1 - rx0]
+        else:
+            shrinking = self.fx * self.fy < 1.0
+            part = np.asarray(Image.fromarray(crop).resize(
+                size, Image.BOX if shrinking else Image.BICUBIC,
+                box=(bx0 - rx0, by0 - ry0, bx1 - rx0, by1 - ry0)))
+        pad = ((cy0 - oy0, oy0 + oh - cy1), (cx0 - ox0, ox0 + ow - cx1),
+               (0, 0))
+        if any(p for axis in pad for p in axis):
+            part = np.pad(part, pad, mode="symmetric")
+        return np.ascontiguousarray(part)
+
+    def chips(self, xs, ys, size: int) -> np.ndarray:
+        """(n, size, size, 3) uint8 squares of the resampled image
+        centred at (xs[i], ys[i]) in ORIGINAL pixels."""
+        rx, ry = self.to_resampled(xs, ys)
+        out = np.empty((len(rx), size, size, 3), np.uint8)
+        order = sorted(range(len(rx)), key=lambda i: (ry[i], rx[i]))
+        for i in order:
+            left = int(round(rx[i] - size / 2.0))
+            top = int(round(ry[i] - size / 2.0))
+            out[i] = self.read(left, top, size, size)
+        return out

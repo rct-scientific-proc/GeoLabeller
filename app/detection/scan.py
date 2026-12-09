@@ -1,4 +1,11 @@
-"""Every place on an image scored, and one proposal kept per object."""
+"""Every place on an image scored, and one proposal kept per object.
+
+The image is scored on a grid of places a sixth of a snippet apart, in
+the resampled picture, tile by tile (SCAN_CORE pixels square, with the
+picture round each its snippets need): the cost is the picture's area,
+and the memory one tile's. Then the places the head is surest something
+is at are kept, no two within half a snippet.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,14 +13,15 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from .features import pooled_at
+from .features import tile_cells
+from .train import Stopped
 
-POINTS_PER_BLOCK = 20000        # snippet places described at once
+SCAN_CORE = 2048                # a scan tile's square (resampled px)
 
 
 @dataclass
 class Proposal:
-    image: object               # the project's ImageData
+    image: object               # the Source (or anything with .path, .name)
     x: float                    # original pixels, 0 at the left edge
     y: float
     class_name: str
@@ -26,37 +34,54 @@ def default_step(spec) -> float:
     return max(4.0, spec.pixels / 6.0)
 
 
-def grid_probabilities(torch, detector, prepared, step: float | None = None):
-    """(xs, ys, probs): places every ``step`` resampled pixels and the
-    head's probabilities at each, probs[row, column, output]."""
+def grid_probabilities(torch, trunk, detector, reader, step=None,
+                       should_stop=None, progress=None, core=SCAN_CORE):
+    """(xs, ys, probs): places every ``step`` resampled pixels over the
+    picture ``reader`` (snippet.Resampled) reads, and the head's
+    probabilities at each, probs[row, column, output]. A tile with no
+    data in it is background throughout."""
     step = step or default_step(detector.spec)
-    height, width = prepared.shape
-    xs = np.arange(step / 2.0, width, step)
-    ys = np.arange(step / 2.0, height, step)
+    size = detector.spec.pixels
+    xs = np.arange(step / 2.0, reader.out_width, step)
+    ys = np.arange(step / 2.0, reader.out_height, step)
     outputs = len(detector.classes) + 1
-    probs = np.empty((len(ys), len(xs), outputs), np.float32)
-    rows = max(1, POINTS_PER_BLOCK // max(1, len(xs)))
-    for r0 in range(0, len(ys), rows):
-        r1 = min(len(ys), r0 + rows)
-        gy, gx = np.meshgrid(ys[r0:r1], xs, indexing="ij")
-        found = pooled_at(prepared.cells, detector.spec.pixels,
-                          gx.ravel(), gy.ravel())
-        probs[r0:r1] = detector.probabilities(torch, found).reshape(
-            r1 - r0, len(xs), outputs)
+    probs = np.zeros((len(ys), len(xs), outputs), np.float32)
+    probs[..., 0] = 1.0
+    columns = max(1, int(np.ceil(reader.out_width / core)))
+    rows = max(1, int(np.ceil(reader.out_height / core)))
+    total, done = columns * rows, 0
+    for row in range(rows):
+        for column in range(columns):
+            if should_stop is not None and should_stop():
+                raise Stopped()
+            if progress is not None:
+                progress(done, total)
+            done += 1
+            x0, y0 = column * core, row * core
+            x1 = min(reader.out_width, x0 + core)
+            y1 = min(reader.out_height, y0 + core)
+            c0, c1 = np.searchsorted(xs, x0), np.searchsorted(xs, x1)
+            r0, r1 = np.searchsorted(ys, y0), np.searchsorted(ys, y1)
+            if c1 <= c0 or r1 <= r0:
+                continue
+            tile = tile_cells(torch, trunk, reader, x0, y0, x1, y1, size)
+            if tile is None:
+                continue
+            gx, gy = np.meshgrid(xs[c0:c1], ys[r0:r1])
+            found = tile.pooled(size, gx.ravel(), gy.ravel())
+            probs[r0:r1, c0:c1] = detector.probabilities(
+                torch, found).reshape(r1 - r0, c1 - c0, outputs)
+    if progress is not None:
+        progress(total, total)
     return xs, ys, probs
 
 
-def find_objects(torch, detector, prepared, threshold: float = 0.5,
-                 step: float | None = None,
-                 spacing: float | None = None) -> list[Proposal]:
-    """The objects on one image: the places where the head is surest that
-    something (not background) is there, at least ``threshold`` sure and
-    no two within ``spacing`` resampled pixels (half a snippet unless
-    given) - one proposal for one object."""
-    spec = detector.spec
-    step = step or default_step(spec)
-    spacing = spacing or spec.pixels / 2.0
-    xs, ys, probs = grid_probabilities(torch, detector, prepared, step)
+def peaks(xs, ys, probs, threshold: float, spacing: float) -> list[tuple]:
+    """(x, y, score, class index, class score) in the grid's pixels: the
+    places where something-is-here (1 - P(background)) is at least
+    ``threshold`` and highest of its 3 x 3, surest first, none within
+    ``spacing`` of a surer one, each moved to the weighted centre of its
+    3 x 3."""
     objectness = 1.0 - probs[..., 0]
     padded = np.pad(objectness, 1, constant_values=-1.0)
     around = sliding_window_view(padded, (3, 3)).max(axis=(2, 3))
@@ -64,7 +89,7 @@ def find_objects(torch, detector, prepared, threshold: float = 0.5,
                                & (objectness >= threshold))
     order = np.argsort(objectness[rows, columns])[::-1]
     kept: list[tuple[float, float]] = []
-    proposals = []
+    out = []
     for i in order:
         r, c = rows[i], columns[i]
         r0, r1 = max(0, r - 1), min(len(ys), r + 2)
@@ -79,8 +104,32 @@ def find_objects(torch, detector, prepared, threshold: float = 0.5,
         kept.append((x, y))
         score = float(objectness[r, c])
         best = int(np.argmax(probs[r, c, 1:]))
-        proposals.append(Proposal(
-            prepared.image, x / prepared.fx, y / prepared.fy,
-            detector.classes[best], score,
-            float(probs[r, c, 1 + best] / score) if score > 0 else 0.0))
-    return proposals
+        out.append((x, y, score, best,
+                    float(probs[r, c, 1 + best] / score) if score > 0 else 0.0))
+    return out
+
+
+def find_objects(torch, trunk, detector, source, threshold: float = 0.5,
+                 step: float | None = None, spacing: float | None = None,
+                 should_stop=None, progress=None,
+                 reader=None) -> list[Proposal]:
+    """The objects on one image (a train.Source): the places where the
+    head is surest that something (not background) is there, at least
+    ``threshold`` sure and no two within ``spacing`` resampled pixels
+    (half a snippet unless given) - one proposal for one object."""
+    spec = detector.spec
+    step = step or default_step(spec)
+    spacing = spacing or spec.pixels / 2.0
+    own = reader is None
+    if own:
+        reader = source.resampled().__enter__()
+    try:
+        xs, ys, probs = grid_probabilities(torch, trunk, detector, reader,
+                                           step, should_stop, progress)
+    finally:
+        if own:
+            reader.__exit__(None, None, None)
+    return [Proposal(source, x / reader.fx, y / reader.fy,
+                     detector.classes[best], score, class_score)
+            for x, y, score, best, class_score
+            in peaks(xs, ys, probs, threshold, spacing)]

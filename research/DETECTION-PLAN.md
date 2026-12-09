@@ -32,19 +32,27 @@ removed in 2.11.3.
 
 | Step | Module | What it does |
 |---|---|---|
-| The square | `snippet.py` | Metres per pixel from the image's recorded ground size. The whole image is resampled so that the square is `pixels` across: averaged when shrinking, bicubic when enlarging, from full resolution. |
-| Descriptions | `features.py` | ResNet18 without its pooling and last layer runs over the resampled image in 2048 px tiles, with a 128 px margin round each. That gives 512 numbers per 32 px cell. A snippet anywhere is the average of the cells it covers, weighted by how much of each it covers. |
-| Training | `train.py` | Labels give the examples of their class: the label's place and 8 places a little either side of it. Places farther than half a snippet from every label are background. After a first fit, whatever the head is sure of away from every label goes back in as background (hard negatives), and it is fitted again. The head is 512 -> 256 -> classes + background, with class weights balanced (square-rooted). |
-| Scan | `scan.py` | Places a sixth of a snippet apart. Something-is-here = 1 - P(background). It keeps local peaks above the threshold, no two within half a snippet, each placed at the weighted centre of its 3 x 3. |
-| Second look | `classify.py` | Names each proposal's class again from its own snippet, cut exactly and enlarged (224 px). The whole of ResNet18 runs on it, over 1, 2 or 8 views, and a head trained the same way on the labels' snippets reads the result. |
+| The square | `snippet.py` | Metres per pixel from the image's recorded ground size. The image is resampled so that the square is `pixels` across, a rectangle at a time (averaged when shrinking, bicubic when enlarging, from full resolution, mirrored past the edges), drawn as the app draws it (Display Settings: bands, stretch, gamma). A rectangle read alone equals the same rectangle of the whole resampled image. |
+| Descriptions | `features.py` | ResNet18 without its pooling and last layer runs over a tile of the resampled image, with a margin of half a snippet plus 128 px round it. That gives 512 numbers per 32 px cell. A snippet anywhere is the average of the cells it covers, weighted by how much of each it covers. An all-black tile (no data) is background without running the network. |
+| Training | `train.py` | It reads 512 px squares round the labels and ignored places, plus 2 random squares of each fully labelled image (at most 600 and 300). Labels give the examples of their class: the label's place and 8 places a little either side of it. Places more than half a snippet from every label are background: 40 a square, more when there are few squares (3000 in all). Ignored places are background. After a first fit, whatever the head is surest of away from every label goes back in as background (hard negatives, 15 a square), and it is fitted again. The head is 512 -> 256 -> classes + background, with class weights balanced (square-rooted); each feature is divided by its spread, never less than a tenth of the typical one. |
+| Scan | `scan.py` | 2048 px tiles. Places a sixth of a snippet apart. Something-is-here = 1 - P(background). It keeps local peaks above the threshold, no two within half a snippet, each placed at the weighted centre of its 3 x 3. Small tiles give exactly what one big tile gives. |
+| Second look | `classify.py` | Names each proposal's class again from its own snippet, cut exactly and enlarged (224 px). The whole of ResNet18 runs on it, over 1, 2 or 8 views, and a head trained the same way on the labels' snippets (300 a class at most) reads the result. |
 | Scoring | `evaluate.py` | A proposal finds an object within its radius, surest first. It reports average precision, recall and precision at thresholds, false alarms per image (and how many of them were on decoys), and whether the class was right. |
-| Out | `review_file.py` | A Model Review file (image, size, x, y, class, score, description). |
+| The detector | `model.py` | Both heads, their spreads, the settings, the check's scores and what it learnt from, in one file (`torch.save`, read with `weights_only`). |
+| The proposals | `detections.py` | The file beside the project, in Model Review's format, written by the keep rule (in the app section). Also reads which labels came from proposals and where Ignore was said. |
+| The jobs | `session.py` | What the project gives to learn from and to look at (the rules in the app section), and the training and scanning jobs the window runs on its thread. |
+| The window | `window.py` | Labels > Find Objects... (the app section). |
 
-`tests/test_detection.py` tests the pieces. It covers the scale from
-metres, resampling, pooling at the edges, cutting, the scan keeping one
-proposal per object, scoring, and the review file read back by Model
-Review. With ResNet18's weights present, it also runs a train-and-scan
-across two resolutions (~17 s).
+`tests/test_detection.py` (51 tests) tests the engine. It covers the
+scale from metres, a resampled rectangle against the whole, mirroring,
+16-bit drawing, chips, pooling at the edges, peaks, tiles not changing
+the scan, scoring, what a training learns from, the squares it reads,
+the spread floor and the negatives a square, the proposals file's keep
+rule (Find Candidates' hunt tests, ported), the notes, the detector file
+read back, and, with ResNet18's weights present, a train-and-scan across
+two resolutions (~20 s). `tests/test_find_objects_window.py` (30 tests)
+covers the window and its main-window part with stand-ins for the
+engine; twelve mutations of the window and the wiring are each caught.
 
 `research/detect_check.py <project>` runs the whole loop. It trains on the
 labelled images, checks itself on held-back labelled images (`--check`),
@@ -135,6 +143,43 @@ labels' snippets. Class right among the animals found, threshold 0.5:
 - The second look costs about 0.7 s an image for ~30 proposals at
   224 px, 2 views. Its training takes 16 s.
 
+### The app's engine on the same set (2026-12-09)
+
+The pipeline as the app runs it - read in tiles, drawn through Display
+Settings, the check first - at 24 m / 100 px, 2 views, through
+`research/detect_check.py`:
+
+| Run | AP | Recall | Precision | False/image | Class right | Scan s/image |
+|---|---|---|---|---|---|---|
+| Prototype (whole images) | 0.873 | 86.0% | 87.8% | 3.60 | 77% | 5.8 |
+| App, 40 negatives a square | 0.852 | 85.8% | 85.1% | 4.50 | 73% | 6.9 |
+| App, 100 negatives a square | 0.848 | 85.0% | 85.6% | 4.30 | 74% | 6.9 |
+
+- Close to the prototype. The tiles' overlap costs about 20% more scan
+  time; in exchange, memory stays bounded however large the image.
+- The class figure moves by about 4 points with the order the second
+  look's examples come in (its check: 77% against the prototype's 74%).
+- More negatives a square did not help here (the held-back check fell
+  from 0.81 to 0.73), so 40 stays; only small sets get more (below).
+- Training took 214 s with the check, 470 s with another run beside it.
+
+Two faults found by the end-to-end test (two small images at 0.5 m a
+pixel, a third at 0.8 m):
+
+- **The spread floor.** Many of ResNet's features are nearly always zero
+  after its last ReLU. Divided by their own tiny spread, a little of one
+  on ground unlike the training's became a huge number, and the head was
+  certain (1.00) of an object there: 50 false places on the bare ground.
+  Each feature's spread is now at least a tenth of the typical one. On
+  CIFAR this changes nothing (no feature is that flat there).
+- **Too few negatives on a small set.** Two small images gave 480
+  negatives, and found 7-11 of the 12 objects across seeds. 3000 in all
+  gives 9-12. Fitting takes as long whatever the count.
+
+The misses that remain are rings on the image at 0.8 m: enlarged 3.2
+times against the training's 2, they are blurrier. Imagery of mixed
+sharpness is what a blur augmentation in training would address (Next).
+
 ### Recommended defaults (from this set)
 
 - **Square:** about 1.5 x the largest object's length. **Snippet:**
@@ -145,23 +190,63 @@ labels' snippets. Class right among the animals found, threshold 0.5:
 - **Second look:** on, 224 px; 8 views for overhead imagery (2 on this
   upright test set).
 
+## In the app (2026-12-09, "go ahead and continue implementing the full feature")
+
+Decisions I made building it. Each is easy to change.
+
+1. **Labels > Find Objects...** opens a window where Find Candidates
+   used to sit. It needs PyTorch, so it works only in source runs, as
+   Model Review's training does; in the installed Python build the
+   window opens with Train greyed out and says why. GeoLabeller Slim gets it in the port.
+2. **What it learns from.** Every image in the project with a label on
+   it.
+   - An image counts as fully labelled when at least one of its labels
+     was placed by a person. Labels accepted from the detector's own
+     proposals (its file's notes say which) teach their class, but do
+     not make the rest of their image background.
+   - Hard-negative-source images teach background.
+   - Ignore verdicts on the detector's proposals teach background at
+     those spots.
+   - Rejected labels (Snippet Editor Review) are neither object nor
+     background.
+   - Classes need at least 10 labels; any class can be unticked.
+3. **It reads windows, not whole images.** Training reads squares
+   round the labels plus some random background squares, capped in
+   number. A scan reads the image in tiles. Either way, memory stays
+   bounded on a 20,000 px image.
+4. **The check comes first:** a quarter of the fully labelled images
+   (from 4; at most 6 scanned) are held back. The window shows the
+   scores, then trains on everything.
+5. **The trained detector is kept beside the project**
+   (`<project>.detector.pt`) and reloaded with the window. The window
+   says when the labels have changed since it was trained.
+6. **Proposals go into a file beside the project**
+   (`<project>.detections.json`, Model Review's format). A run keeps
+   every verdict already given, and everything on images it did not
+   look at (Find Candidates' rule, restored from 2.11.2). A group run
+   or a near-object run opens the file in Model Review.
+7. **Which images are scanned:** only images with no labels that are
+   not hard-negative sources.
+   - **Group:** the selected group's images.
+   - **Near this object:** the images covering a label's place (label
+     right-click > Find Objects on Images Here).
+   - **While cycling:** each image the cycle shows, and the next one
+     read ahead. Its proposals are drawn on the map as dashed rings
+     with class and score; they are not labels. They also go into the
+     file for Model Review.
+
 ## Next
 
+- A blur augmentation in training (each square also read from a
+  coarser copy), for imagery of mixed sharpness.
 - A test set whose animals are turned at random, to set the second
   look's views on data that looks like overhead imagery.
-- Run it on real imagery with real labels: the `large/` check (48 m ->
-  100 px) gave AP 0.918 on synthetic shapes, but CIFAR is the only real
-  test so far.
-- Read through the app's Display Settings, as Model Review's chips are.
-  Today it reads the first three bands, stretched if they are not 8-bit.
-- Speed: ~10 s to describe a 6000 x 6000 image on this CPU.
-- The three ways to run it, as windows: the group run first (Model
-  Review), then near this object, then during cycling (read ahead, as the
-  cycle's prefetch does).
-- Keep the trained detector beside the project, and retrain when the
-  labels change. Model Review's Ignore verdicts on proposals become hard
-  negatives.
-- Slim: export the trunk with dynamic height and width
-  (models/make_resnet18_features.py exports 64 x 64 chips only). The head
-  is trained in C++ as learn/head.cpp does, and the Python results serve
-  as the test reference.
+- Run it on real imagery with real labels: CIFAR is the only real test
+  so far.
+- Scan speed: about 7 s for a 1600 x 1600 image resampled to 2500 px.
+  Larger tiles cut the overlap where memory allows.
+- At release: a How-To chapter, and the release notes.
+- Slim, after Ryan has tried the Python version: export the trunk with
+  dynamic height and width (models/make_resnet18_features.py exports
+  64 x 64 chips only). The heads are trained in C++ as learn/head.cpp
+  does, and the Python results serve as the test reference.
