@@ -118,6 +118,26 @@ def _decode(values) -> list:
             for v in values]
 
 
+_ATTRS = ("metres", "pixels", "rows", "looks", "sources_count")
+_DATASETS = ("images", "object_ids", "features", "source_paths",
+             "source_marks", "look_rows", "look_features",
+             "classes") + tuple(name for name, _d in _ROW_COLUMNS)
+
+
+def _damage(f) -> str | None:
+    """What makes a file marked as a training set unusable, or None. Its
+    classes must end with hard_negative, once (MIC's rule): ensure_classes
+    and the hard negatives' index rely on it."""
+    missing = ([name for name in _ATTRS if name not in f.attrs]
+               + [name for name in _DATASETS if name not in f])
+    if missing:
+        return f"it is damaged (it has no {', '.join(missing)})"
+    classes = _decode(f["classes"][()])
+    if classes.count(HARD_NEGATIVE) != 1 or classes[-1] != HARD_NEGATIVE:
+        return f"its classes do not end with {HARD_NEGATIVE}, as MIC's must"
+    return None
+
+
 class TrainingSet:
     """An open training set: ``TrainingSet(path, metres, pixels)`` makes
     one where there is none. Raises NotATrainingSet for another kind of
@@ -126,11 +146,16 @@ class TrainingSet:
 
     def __init__(self, path, metres: float, pixels: int, create=True):
         self.path = Path(path)
+        # A folder first: on Windows its size is 0, and it was "not found"
+        # or "a folder" by whether one might be made (2026-12-09).
+        if self.path.is_dir():
+            raise NotATrainingSet("it is a folder")
         there = self.path.exists() and self.path.stat().st_size > 0
         if not there and not create:
             raise FileNotFoundError(str(self.path))
-        if self.path.is_dir():
-            raise NotATrainingSet("it is a folder")
+        if not there and (metres is None or pixels is None):
+            raise ValueError("a new training set needs its square and its "
+                             "snippet size")
         self._f = h5py.File(self.path, "a" if there else "w")
         try:
             if there:
@@ -138,11 +163,14 @@ class TrainingSet:
                 self._drop_uncommitted()
             else:
                 self._create(metres, pixels)
+            self.metres = float(self._f.attrs["metres"])
+            self.pixels = int(self._f.attrs["pixels"])
         except BaseException:
             self._f.close()
+            self._f = None
+            if not there:
+                self.path.unlink(missing_ok=True)   # nothing half made
             raise
-        self.metres = float(self._f.attrs["metres"])
-        self.pixels = int(self._f.attrs["pixels"])
 
     def __enter__(self):
         return self
@@ -203,6 +231,9 @@ class TrainingSet:
                     else ""))
         if int(f.attrs[MARK]) > FORMAT:
             raise NotATrainingSet("a newer GeoLabeller wrote it")
+        damage = _damage(f)
+        if damage:
+            raise NotATrainingSet(damage)
         held = (float(f.attrs["metres"]), int(f.attrs["pixels"]))
         if metres is not None and (abs(held[0] - float(metres)) > 1e-6
                                    or held[1] != int(pixels)):
@@ -289,7 +320,8 @@ class TrainingSet:
 
     def ensure_classes(self, names) -> list:
         """The class list with ``names`` in it, before hard_negative (MIC:
-        always last); the hard negatives' indices follow it."""
+        always last, as opening the file checked); the hard negatives'
+        indices follow it."""
         classes = self.classes
         new = [n for n in dict.fromkeys(names)
                if n and n != HARD_NEGATIVE and n not in classes]
@@ -332,6 +364,7 @@ class TrainingSet:
         rows' indices."""
         if not rows:
             return range(len(self), len(self))
+        _refuse(rows, images, features, self.pixels)
         f = self._f
         classes = self.ensure_classes([r.class_name for r in rows])
         index = {name: i for i, name in enumerate(classes)}
@@ -394,6 +427,32 @@ class TrainingSet:
         self._f.flush()
 
 
+def _refuse(rows, images, features, pixels: int) -> None:
+    """ValueError for rows that do not fit, before anything is written
+    (2026-12-09: a row of class "" failed after its image was entered as
+    a source; a label of class hard_negative went in as one; one snippet
+    for two rows was spread over both)."""
+    for r in rows:
+        if r.kind not in KIND_NAMES:
+            raise ValueError(f"a row of no known kind ({r.kind})")
+        if r.split not in (TRAIN, VALIDATE, TEST):
+            raise ValueError(f"a row of no known split ({r.split})")
+        if not r.class_name:
+            raise ValueError("a row without a class")
+        if (r.kind == LABEL) == (r.class_name == HARD_NEGATIVE):
+            raise ValueError(
+                f"a {KIND_NAMES[r.kind]} row of class {r.class_name!r}: "
+                f"labels have their own classes, every other row is a "
+                f"{HARD_NEGATIVE}")
+    k = len(rows)
+    if np.shape(images) != (k, pixels, pixels, 3):
+        raise ValueError(f"{k} rows need {k} snippets of {pixels} px, not "
+                         f"{np.shape(images)}")
+    if np.shape(features) != (k, FEATURES):
+        raise ValueError(f"{k} rows need {k} descriptions of {FEATURES}, "
+                         f"not {np.shape(features)}")
+
+
 def describe_file(path) -> dict | None:
     """What a training set holds, without opening it for writing: None
     when it is missing or not one."""
@@ -402,7 +461,7 @@ def describe_file(path) -> dict | None:
         return None
     try:
         with h5py.File(path, "r") as f:
-            if MARK not in f.attrs:
+            if MARK not in f.attrs or _damage(f):
                 return None
             n = int(f.attrs["rows"])
             metres, pixels = float(f.attrs["metres"]), int(f.attrs["pixels"])
@@ -414,7 +473,7 @@ def describe_file(path) -> dict | None:
     except (OSError, KeyError, ValueError):
         return None
     active = ~removed
-    hn = classes.index(HARD_NEGATIVE)
+    hn = len(classes) - 1               # hard_negative (_damage checked)
     per_class = {classes[c]: int(((labels == c) & active).sum())
                  for c in range(len(classes)) if c != hn}
     return {"metres": metres, "pixels": pixels, "rows": n,

@@ -73,6 +73,7 @@ class Detector:
     def probabilities(self, torch, X: np.ndarray) -> np.ndarray:
         x = torch.from_numpy(((np.asarray(X, np.float32) - self.mean)
                               / self.std).astype(np.float32))
+        self.head.eval()                # dropout off, whoever had it on
         with torch.inference_mode():
             return torch.softmax(self.head(x), dim=1).numpy()
 
@@ -92,9 +93,20 @@ def spread(X: np.ndarray) -> np.ndarray:
     its last ReLU: divided by their own tiny spread, a little of one on
     ground unlike any it learnt from becomes a huge number and the head
     is certain of an object there (2026-12-09: 50 false places on the
-    bare ground of an image at another resolution)."""
+    bare ground of an image at another resolution).
+
+    When most features never vary (few rows), the typical spread is that
+    of those that do; when none does, there is none to go by and the
+    features are left as they are (2026-12-09: the floor was nought and
+    a feature that never varied was magnified a millionfold)."""
     std = X.std(axis=0)
-    floor = SPREAD_FLOOR * float(np.median(std))
+    typical = float(np.median(std))
+    if typical == 0.0:
+        varying = std[std > 0]
+        if not len(varying):
+            return np.ones_like(std) + 1e-6
+        typical = float(np.median(varying))
+    floor = SPREAD_FLOOR * typical
     return np.maximum(std, floor) + 1e-6
 
 
@@ -151,9 +163,22 @@ def fit_focal(torch, X: np.ndarray, y: np.ndarray, split: np.ndarray,
     batches of ``batch``, epoch by epoch with the focal loss; after each
     epoch the loss on the validation rows, and the head of the best
     epoch kept - stopping when ``patience`` epochs pass without a better
-    one. Without validation rows, the training loss decides."""
+    one. Without validation rows, the training loss decides.
+
+    Its draws (the head's first weights, dropout, the order of the rows)
+    come from ``seed``, and the rest of the process draws afterwards as
+    it would have without it (2026-12-09: it once reseeded PyTorch's
+    generator for the whole process)."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        return _fit_focal(torch, X, y, split, outputs, batch, max_epochs,
+                          patience, seed, alpha, gamma, progress,
+                          should_stop)
+
+
+def _fit_focal(torch, X, y, split, outputs, batch, max_epochs, patience,
+               seed, alpha, gamma, progress, should_stop) -> Fitted:
     from .trainingset import TRAIN, VALIDATE
-    torch.manual_seed(seed)
     generator = torch.Generator().manual_seed(seed)
     X = np.asarray(X, np.float32)
     y = np.asarray(y, np.int64)
@@ -164,30 +189,42 @@ def fit_focal(torch, X: np.ndarray, y: np.ndarray, split: np.ndarray,
         raise ValueError("nothing in the training split to learn from")
     if not len(check_rows):
         check_rows = train_rows
+    # Once a NaN or infinity here left no epoch best, and PyTorch said
+    # "Expected state_dict to be dict-like" (2026-12-09).
+    if not (np.isfinite(X[train_rows]).all()
+            and np.isfinite(X[check_rows]).all()):
+        raise ValueError("a description to learn from is not a number "
+                         "(NaN or infinity): the training set is damaged")
+    max_epochs = max(1, int(max_epochs))    # and said so in the progress
     mean = X[train_rows].mean(axis=0)
     std = spread(X[train_rows])
-    x = torch.from_numpy(((X - mean) / std).astype(np.float32))
-    t = torch.from_numpy(y)
+
+    # Only the rows learnt from and checked on are normalised: the test
+    # rows were once a second copy of the whole set.
+    def normalised(rows):
+        return (torch.from_numpy(((X[rows] - mean) / std).astype(np.float32)),
+                torch.from_numpy(y[rows]))
+    train_x, train_t = normalised(train_rows)
+    check_x, check_t = ((train_x, train_t) if check_rows is train_rows
+                        else normalised(check_rows))
     if alpha is None:
         alpha = class_alphas(np.bincount(y[train_rows], minlength=outputs))
     alpha = torch.as_tensor(np.asarray(alpha, np.float32))
     head = make_head(torch, X.shape[1], outputs)
     optimiser = torch.optim.AdamW(head.parameters(), lr=LEARNING_RATE,
                                   weight_decay=1e-4)
-    order_of = torch.from_numpy(train_rows)
-    check_x, check_t = x[torch.from_numpy(check_rows)], \
-        t[torch.from_numpy(check_rows)]
     batch = max(1, int(batch))
     best, best_state, best_epoch, waited, epochs = math.inf, None, 0, 0, 0
-    for epoch in range(max(1, int(max_epochs))):
+    for epoch in range(max_epochs):
         if should_stop is not None and should_stop():
             raise Stopped()
         head.train()
-        order = order_of[torch.randperm(len(train_rows), generator=generator)]
+        order = torch.randperm(len(train_rows), generator=generator)
         for start in range(0, len(order), batch):
             pick = order[start:start + batch]
             optimiser.zero_grad()
-            focal_loss(torch, head(x[pick]), t[pick], alpha, gamma).backward()
+            focal_loss(torch, head(train_x[pick]), train_t[pick], alpha,
+                       gamma).backward()
             optimiser.step()
         head.eval()
         with torch.inference_mode():
@@ -205,6 +242,9 @@ def fit_focal(torch, X: np.ndarray, y: np.ndarray, split: np.ndarray,
             waited += 1
             if waited >= patience:
                 break
+    if best_state is None:
+        raise ValueError("the training went wrong: its loss was not a "
+                         "number in any epoch")
     head.load_state_dict(best_state)
     head.eval()
     return Fitted(head, mean, std, epochs, best_epoch, best)

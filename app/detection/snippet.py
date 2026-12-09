@@ -68,6 +68,13 @@ def _filter(factor: float):
     return Image.BOX if factor < 1.0 else Image.BICUBIC
 
 
+def _mirrored(start: int, count: int, n: int) -> np.ndarray:
+    """The pixels of an axis of ``n`` that ``count`` from ``start`` show,
+    the axis mirrored past both ends (numpy's "symmetric")."""
+    i = np.mod(np.arange(start, start + count, dtype=np.int64), 2 * n)
+    return np.where(i < n, i, 2 * n - 1 - i)
+
+
 def resampled_size(width: int, height: int, scale) -> tuple[int, int]:
     """The whole resampled image's size."""
     return (max(1, int(round(width * scale[0]))),
@@ -146,18 +153,24 @@ class Resampled:
     def read(self, ox0: int, oy0: int, ow: int, oh: int) -> np.ndarray:
         """(oh, ow, 3) uint8: the rectangle of the resampled image at
         (ox0, oy0), as cut from the whole one. Beyond the image's edge it
-        is the picture mirrored (as the network's own padding of a whole
-        image would be)."""
+        is the whole image mirrored, as numpy's "symmetric" padding of it
+        would be: the edge pixel twice, then the image backwards, and so
+        on. (2026-12-09: a rectangle wholly outside was one pixel spread
+        over it, and one mostly outside mirrored only the part it read.)"""
+        if (ox0 >= 0 and oy0 >= 0 and ox0 + ow <= self.out_width
+                and oy0 + oh <= self.out_height):
+            return self._inside(ox0, oy0, ow, oh)
+        columns = _mirrored(ox0, ow, self.out_width)
+        rows = _mirrored(oy0, oh, self.out_height)
+        x0, y0 = int(columns.min()), int(rows.min())
+        part = self._inside(x0, y0, int(columns.max()) + 1 - x0,
+                            int(rows.max()) + 1 - y0)
+        return np.ascontiguousarray(part[(rows - y0)[:, None], columns - x0])
+
+    def _inside(self, cx0: int, cy0: int, w: int, h: int) -> np.ndarray:
+        """read() of a rectangle inside the image."""
         from PIL import Image
-        cx0, cy0 = max(0, ox0), max(0, oy0)
-        cx1 = min(self.out_width, ox0 + ow)
-        cy1 = min(self.out_height, oy0 + oh)
-        if cx1 <= cx0 or cy1 <= cy0:
-            # Wholly outside: mirror what is nearest (a sliver of edge).
-            near_x = min(max(ox0, 0), self.out_width - 1)
-            near_y = min(max(oy0, 0), self.out_height - 1)
-            edge = self.read(near_x, near_y, 1, 1)
-            return np.broadcast_to(edge, (oh, ow, 3)).copy()
+        cx1, cy1 = cx0 + w, cy0 + h
         # The original pixels under it, with a margin for the filter.
         bx0, bx1 = cx0 / self.fx, cx1 / self.fx
         by0, by1 = cy0 / self.fy, cy1 / self.fy
@@ -185,10 +198,6 @@ class Resampled:
             part = np.asarray(across.resize(
                 size, _filter(self.fy),
                 box=(0, by0 - ry0, size[0], by1 - ry0)))
-        pad = ((cy0 - oy0, oy0 + oh - cy1), (cx0 - ox0, ox0 + ow - cx1),
-               (0, 0))
-        if any(p for axis in pad for p in axis):
-            part = np.pad(part, pad, mode="symmetric")
         return np.ascontiguousarray(part)
 
     def chips(self, xs, ys, size: int) -> np.ndarray:

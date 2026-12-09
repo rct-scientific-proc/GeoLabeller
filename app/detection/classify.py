@@ -56,6 +56,7 @@ class Classifier:
 
     def probabilities(self, torch, described: list[np.ndarray]) -> np.ndarray:
         total = None
+        self.head.eval()                # dropout off, whoever had it on
         for X in described:
             x = torch.from_numpy(((np.asarray(X, np.float32) - self.mean)
                                   / self.std).astype(np.float32))

@@ -170,7 +170,11 @@ def project_facts(project, spec, notes) -> Facts:
         for label in image.labels:
             place = (float(label.pixel_x), float(label.pixel_y))
             name = label.class_name or ""
-            if getattr(label, "review", "") == REVIEW_REJECTED or not name:
+            # A label of the class the H5 export reserves (which an import
+            # can still bring) is kept away from but not learnt as a class:
+            # in the file it would be a hard negative marked as a label.
+            if (getattr(label, "review", "") == REVIEW_REJECTED or not name
+                    or name == ts.HARD_NEGATIVE):
                 facts.others.append(place)
             else:
                 facts.labels.append(FactLabel(
