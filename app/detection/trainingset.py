@@ -435,7 +435,11 @@ def assign_splits(new_classes, new_objects, existing_counts, object_splits,
     ``shares`` (train, validate, test fractions): the rows in a random
     order, each to the split furthest below its share of the class. A
     row of a linked object goes where the object's other views are
-    (``object_splits``; "" is no object), so no object is in two.
+    (``object_splits``; "" is no object), so no object is in two. A new
+    object's split is chosen when the first of its views comes up, and
+    all its views are counted then, so the choices after see them
+    (2026-12-09: counted a view at a time as each came up, twenty 3-view
+    objects of a class went 57 / 0 / 3, not 42 / 9 / 9).
 
     ``existing_counts`` maps class -> [train, validate, test] counts of
     the rows already there (removed ones left out)."""
@@ -450,8 +454,15 @@ def assign_splits(new_classes, new_objects, existing_counts, object_splits,
     final = {name: counts[name].sum() + totals.get(name, 0)
              for name in counts}
     objects = dict(object_splits)
+    views: dict = {}
+    for i, obj in enumerate(new_objects):
+        if obj:
+            views.setdefault(obj, []).append(i)
     out = [TRAIN] * len(new_classes)
+    done = [False] * len(new_classes)
     for i in rng.permutation(len(new_classes)):
+        if done[i]:
+            continue
         name, obj = new_classes[i], new_objects[i]
         if obj and obj in objects:
             choice = objects[obj]
@@ -461,8 +472,10 @@ def assign_splits(new_classes, new_objects, existing_counts, object_splits,
             choice = int(rng.choice(best))
             if obj:
                 objects[obj] = choice
-        counts[name][choice] += 1
-        out[i] = choice
+        for k in (views[obj] if obj else [i]):
+            counts[new_classes[k]][choice] += 1
+            out[k] = choice
+            done[k] = True
     return out
 
 
