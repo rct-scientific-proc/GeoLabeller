@@ -119,19 +119,28 @@ def _decode(values) -> list:
 
 
 _ATTRS = ("metres", "pixels", "rows", "looks", "sources_count")
-_DATASETS = ("images", "object_ids", "features", "source_paths",
-             "source_marks", "look_rows", "look_features",
-             "classes") + tuple(name for name, _d in _ROW_COLUMNS)
+# The datasets each count (an attribute) says how many rows of are in.
+_COUNTED = (("rows", ("images", "object_ids", "features")
+             + tuple(name for name, _d in _ROW_COLUMNS)),
+            ("looks", ("look_rows", "look_features")),
+            ("sources_count", ("source_paths", "source_marks")))
+_DATASETS = ("classes",) + tuple(name for _c, names in _COUNTED
+                                 for name in names)
 
 
 def _damage(f) -> str | None:
     """What makes a file marked as a training set unusable, or None. Its
     classes must end with hard_negative, once (MIC's rule): ensure_classes
-    and the hard negatives' index rely on it."""
+    and the hard negatives' index rely on it. A dataset may hold more rows
+    than its count (an update cut short), never fewer."""
     missing = ([name for name in _ATTRS if name not in f.attrs]
                + [name for name in _DATASETS if name not in f])
     if missing:
         return f"it is damaged (it has no {', '.join(missing)})"
+    short = [name for count, names in _COUNTED for name in names
+             if f[name].shape[0] < int(f.attrs[count])]
+    if short:
+        return f"it is damaged (rows missing from {', '.join(short)})"
     classes = _decode(f["classes"][()])
     if classes.count(HARD_NEGATIVE) != 1 or classes[-1] != HARD_NEGATIVE:
         return f"its classes do not end with {HARD_NEGATIVE}, as MIC's must"
