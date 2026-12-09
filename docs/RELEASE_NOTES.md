@@ -2,6 +2,82 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 3.0.0 (2026-12-08) - GeoLabeller Slim beside it
+
+From this release on, each release page carries two installers:
+GeoLabeller-3.0.0-win64.msi, this app, and GeoLabeller-Slim-3.0.0-win64.msi,
+GeoLabeller Slim. Slim is the same tool written in C++: smaller, and it
+needs no Python. It is a separate program, installed beside this one, and
+it opens the same project files, so a project can go back and forth
+between the two. It is not free software. On its first start it brings
+over your user name, recent projects, folders and settings from this app.
+
+This release also fixes faults found while GeoLabeller Slim was written,
+by comparing the two programs step by step.
+
+Snippet Editor masks:
+- The background's spread in a mask's statistics is now right on an even
+  background. On a flat background far from the window's average it came
+  out as rounding noise (such as 7.8e-05) instead of 0.
+- Add Mask with the name of a mask that cannot be read now picks that mask
+  up instead of adding a second one of the same name, after which Delete
+  failed.
+- The statistics are brought up to date after Add Mask.
+- Add Mask and Delete keep saying why they are unavailable on a snippet
+  that cannot be edited, after a snippet that could be.
+- Choosing Orient or Measure in the middle of a paint stroke ends the
+  stroke there and keeps what was painted.
+
+HDF5 export:
+- Appending to a file keeps another program's columns as they were: their
+  attributes, compression and chunking.
+- An append that is refused leaves the file exactly as it was.
+- A file that holds other data and no snippet dataset is refused at once,
+  with the reason: an export written beside that data could never be
+  appended to. A folder is refused too.
+- An image that fails partway leaves nothing of itself in the file, so the
+  counts say what was written.
+- The estimate counts nothing for an image smaller than a snippet.
+- The negative split ratio is recorded only when negatives were split; a
+  split value outside 0 to 2 is refused; the mask table made on an append
+  takes the file's own compression; an empty (0-byte) file is written as a
+  new dataset, and the form says so.
+- The export's options are remembered after a restart.
+- The finished message lists five problems of each kind, then "...and N
+  more".
+- A mask that cannot be read, on a label that is not being exported but
+  whose ground is kept out of the hard negatives, is left out and listed
+  instead of failing the whole image.
+- A project without a hard_negative class ends the export with an error
+  instead of leaving it running for ever.
+
+Model Review:
+- A project from before 2.9.4 carries Model Review's older memory of the
+  chips looked at. Since 2.9.4 that memory moved into the review file the
+  first time the file was opened in Model Review, but a project saved
+  before then lost it without a word. It is now kept, and saved with the
+  project, until Model Review has moved it into the review file.
+- A note moved from that memory keeps the name of the file it came from,
+  which Details shows.
+- After an import where the label already there was kept (Import Options:
+  keep the labels already here, or Ask answered so), the chip's note
+  names the label kept, not the one dropped.
+- Add class refuses the name hard_negative, which the HDF5 export keeps
+  for itself, as Edit Classes and the Snippet Editor do.
+- A review file with a number too large to read, or text that is half a
+  character, no longer stops the file from opening or being written.
+- Details shows image names and classes with <, > or & in them as they
+  are, and lets go of the last chip's marks when a picture cannot be read.
+
+Suggest Confidence Ratings and the Snippet Panel:
+- The Class and Show boxes hold their choices from the start, not empty
+  until the first Train.
+- "1 label rated 4 of 5" and "Confidence cleared for 1 label" (was "1
+  labels"); "You rated 1 snippet here that is not in the project yet" (was
+  "that are").
+- The Snippet Panel's tooltip no longer says its tiles are raw source
+  pixels: they are drawn with the image's Display Settings.
+
 ## 2.11.7 (2026-12-08) - Seven fixes
 
 Seven things that went wrong in 2.11.6, put right.
