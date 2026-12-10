@@ -13,6 +13,10 @@ code (app/detection/session.py), as Labels > Find Objects... runs it.
         [--truth truth.json]    where the unlabelled images' objects really
                                 are, to score the blind run (test imagery)
         [--review out.json]     the proposals as a Model Review file
+        [--keep detector.h5]    keep the trained detector in that file
+        [--detector file.h5]    scan with a detector kept before (by
+                                either app), without training: its own
+                                square and second look, this threshold
 
 Images: labelled = any label on it (every object on it labelled); hard
 negative sources = all background; the rest are scanned.
@@ -80,6 +84,8 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--truth")
     parser.add_argument("--review")
+    parser.add_argument("--keep")
+    parser.add_argument("--detector")
     args = parser.parse_args()
 
     project = LabelProject.load(args.project)
@@ -107,12 +113,24 @@ def main():
         if now - last[0] > 10:
             last[0] = now
             print(f"  {text} ({done}/{total})", flush=True)
-    result = session.train_job(facts, session.class_order(project), settings,
-                               set_path, "", progress)
-    model = result.model
-    print(f"trained in {result.seconds:.1f} s; the update "
-          f"{result.applied.added}, {result.applied.removed} set aside; "
-          f"mined {result.mined}")
+    from app.detection import model as model_file
+    from app.detection.features import torch_module
+    if args.detector:
+        model = model_file.load(torch_module(), args.detector)
+        print(f"detector {args.detector}: {model.spec.metres:g} m -> "
+              f"{model.spec.pixels} px, {', '.join(model.classes)}; trained "
+              f"{model.trained_at}; second look "
+              f"{'yes' if model.namer is not None else 'no'}")
+    else:
+        result = session.train_job(facts, session.class_order(project),
+                                   settings, set_path, "", progress)
+        model = result.model
+        print(f"trained in {result.seconds:.1f} s; the update "
+              f"{result.applied.added}, {result.applied.removed} set aside; "
+              f"mined {result.mined}")
+        if args.keep:
+            model_file.save(torch_module(), model, args.keep)
+            print(f"kept as {args.keep}")
     print(f"head report {model.detector.report}")
     print(session.scores_summary(model.scores))
     if model.scores and model.scores.get("detector"):
@@ -121,7 +139,7 @@ def main():
             for name, c in model.scores["detector"]["classes"].items()))
 
     targets, no_ground = session.scan_sources(
-        project.images.values(), spec, notes)
+        project.images.values(), model.spec, notes)
     began = time.perf_counter()
     floor = min(0.1, args.threshold) if args.truth else args.threshold
     scanned = session.scan_job(targets, model, floor, progress)
