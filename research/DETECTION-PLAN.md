@@ -367,8 +367,10 @@ Decisions I made building it. Each is easy to change.
   10,000 labels holds 200,000 rows. Not built: a "Split Again", and a
   way to drop the removed rows from the file (dropping rows renumbers
   them, and the second look's table points at rows by number).
-- At release: a How-To chapter, and the release notes.
-- The port to GeoLabeller Slim, under way since 2026-12-09 (Ryan: "it is
+- Released in 3.0.1 (2026-12-10), with its release notes. GeoLabeller
+  Slim's How-To has a chapter on it; this app's How-To, like Model
+  Review, has none.
+- The port to GeoLabeller Slim, done for 3.0.1 (Ryan, 2026-12-09: "it is
   ready to port to C++ with the onnx runtime"). It runs the same
   half-precision trunk, reads and writes the same training sets and
   detector files, and takes this app's results as its test reference.

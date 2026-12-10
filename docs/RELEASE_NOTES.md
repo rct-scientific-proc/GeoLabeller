@@ -2,6 +2,42 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 3.0.1 (2026-12-10) - Find Objects
+
+Find Objects. GeoLabeller can learn the project's classes from the labels
+made so far, then look for more of them on the images nobody has
+labelled. Open it with Labels > Find Objects... What it finds opens in
+Model Review, a proposal at a time, to be given its class and imported as
+a label, or ignored.
+
+In this app it needs PyTorch: a run from source with requirements-ml.txt.
+The installed GeoLabeller leaves PyTorch out, and the window says so.
+GeoLabeller Slim, on the same release page, has Find Objects with nothing
+to install.
+
+- The square it looks at is set in metres, and resampled to a snippet
+  size in pixels; a hint says what that is on the labelled images and
+  what the measured labels' lengths suggest. A class needs 10 labels to
+  be learnt, and any class can be left out.
+- An image with any label counts as fully labelled: its ground away from
+  the labels is learnt as having nothing on it.
+- Train cuts the snippets into a training set beside the project
+  (<project>.training-<metres>m-<pixels>px.h5), which later runs bring up
+  to date rather than cut again; Choose... keeps it in another file. Each
+  snippet goes to train, validate or test (70/15/15 by default, a linked
+  object's views together), with hard negatives up to 10 times the
+  labels. It learns with a focal loss, and rounds of mining teach it its
+  own confident mistakes. Its scores on the test split are shown.
+- The detector is kept beside the project (<project>.detector.h5) and
+  read back the next time; Save Weights... and Load Weights... move it.
+- In the Selected Group looks at each image of the selected group with
+  no label on it. The proposals are kept beside the project
+  (<project>.detections.json) with what was said of each; Open in Model
+  Review opens them again, and an ignored proposal is learnt as ground
+  the next time.
+- The training set, the detector and the proposals file are shared with
+  GeoLabeller Slim: one made by either app is used by the other.
+
 ## 3.0.0 (2026-12-08) - GeoLabeller Slim beside it
 
 From this release on, each release page carries two installers:
