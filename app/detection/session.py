@@ -55,7 +55,7 @@ MIN_LABELS = 10                 # a class is taught from this many labels
 # images: with one detector, the mistakes found grow with the area (64 M
 # px 136-149, 128 M 287-326, all 534), and 128 M kept its average
 # precision on the blind run (0.955, all 0.950) where 64 M lost some
-# (0.941, twice the false places) - research/DETECTION-PLAN.md.
+# (0.941, twice the false places).
 MINING_AREA = 128_000_000
 MINED_PER_IMAGE = 100           # mistakes kept from one image at most
 MINED_FLOOR = 0.2               # a mistake is at least this sure

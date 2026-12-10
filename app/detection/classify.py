@@ -11,8 +11,7 @@ snippets.
 ``net_px`` enlarges each snippet (bilinear) before the network sees it:
 ResNet18 learnt ImageNet's objects at about 224 px, and an object a half
 of a 100 px snippet is small to it. On the CIFAR test set 224 px named
-the class right 71% of the time against 53% as cut
-(research/DETECTION-PLAN.md).
+the class right 71% of the time against 53% as cut.
 
 Views: 1 the snippet as it is; 2 and its mirror; 8 the four quarter turns
 of each (Model Review's eight). Training takes every view as an example,
