@@ -41,9 +41,10 @@ def _views(chips: np.ndarray, views: int) -> list[np.ndarray]:
 
 
 def describe(torch, trunk, chips: np.ndarray, views: int,
-             net_px: int = NET_PX) -> list[np.ndarray]:
+             net_px: int = NET_PX, should_stop=None) -> list[np.ndarray]:
     """One (n, 512) array per view."""
-    return [pooled_chips(torch, trunk, np.ascontiguousarray(view), net_px)
+    return [pooled_chips(torch, trunk, np.ascontiguousarray(view), net_px,
+                         should_stop=should_stop)
             for view in _views(chips, views)]
 
 
@@ -64,23 +65,25 @@ class Classifier:
             total = p if total is None else total + p
         return total / len(described)
 
-    def name(self, torch, trunk, chips: np.ndarray) -> np.ndarray:
+    def name(self, torch, trunk, chips: np.ndarray,
+             should_stop=None) -> np.ndarray:
         """(n, classes) probabilities for ``chips``."""
         if not len(chips):
             return np.zeros((0, len(self.classes)), np.float32)
-        return self.probabilities(torch, describe(torch, trunk, chips,
-                                                  self.views, self.net_px))
+        return self.probabilities(torch, describe(
+            torch, trunk, chips, self.views, self.net_px, should_stop))
 
 
 def name_proposals(torch, trunk, classifier: Classifier, reader, proposals,
-                   size: int):
+                   size: int, should_stop=None):
     """Give each of ``proposals`` (on the image ``reader`` reads) the
-    classifier's class and how sure it is; returns them."""
+    classifier's class and how sure it is; returns them. A stop asked for
+    (``should_stop``) ends it with train.Stopped."""
     if not proposals:
         return proposals
     chips = reader.chips([q.x for q in proposals], [q.y for q in proposals],
                          size)
-    probs = classifier.name(torch, trunk, chips)
+    probs = classifier.name(torch, trunk, chips, should_stop)
     for q, row in zip(proposals, probs):
         best = int(np.argmax(row))
         q.class_name = classifier.classes[best]

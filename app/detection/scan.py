@@ -8,6 +8,7 @@ is at are kept, no two within half a snippet.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -117,12 +118,20 @@ def peaks(xs, ys, probs, threshold: float, spacing: float) -> list[tuple]:
     ``spacing`` of a surer one, each moved to the weighted centre of its
     3 x 3."""
     objectness = 1.0 - probs[..., 0]
+    if objectness.size == 0:
+        # An image narrower than half a step has no grid (2026-12-10: it
+        # was "could not be read").
+        return []
     padded = np.pad(objectness, 1, constant_values=-1.0)
     around = sliding_window_view(padded, (3, 3)).max(axis=(2, 3))
     rows, columns = np.nonzero((objectness >= around)
                                & (objectness >= threshold))
     order = np.argsort(objectness[rows, columns])[::-1]
-    kept: list[tuple[float, float]] = []
+    # The places kept, by the square of side ``spacing`` they are in: one
+    # nearer than ``spacing`` is in the same square or one beside it, so
+    # only those nine are looked through (2026-12-10: looking through every
+    # place kept took a minute on a 10,000-pixel image of weak scores).
+    kept: dict[tuple[int, int], list[tuple[float, float]]] = {}
     out = []
     for i in order:
         r, c = rows[i], columns[i]
@@ -133,9 +142,14 @@ def peaks(xs, ys, probs, threshold: float, spacing: float) -> list[tuple]:
         total = weight.sum()
         x = float((weight * gx).sum() / total) if total > 0 else xs[c]
         y = float((weight * gy).sum() / total) if total > 0 else ys[r]
-        if any((x - kx) ** 2 + (y - ky) ** 2 < spacing ** 2 for kx, ky in kept):
-            continue
-        kept.append((x, y))
+        if spacing > 0:
+            cx, cy = math.floor(x / spacing), math.floor(y / spacing)
+            if any((x - kx) ** 2 + (y - ky) ** 2 < spacing ** 2
+                   for ax in (cx - 1, cx, cx + 1)
+                   for ay in (cy - 1, cy, cy + 1)
+                   for kx, ky in kept.get((ax, ay), ())):
+                continue
+            kept.setdefault((cx, cy), []).append((x, y))
         score = float(objectness[r, c])
         best = int(np.argmax(probs[r, c, 1:]))
         out.append((x, y, score, best,

@@ -58,6 +58,12 @@ MIN_LABELS = 10                 # a class is taught from this many labels
 # (0.941, twice the false places).
 MINING_AREA = 128_000_000
 MINED_PER_IMAGE = 100           # mistakes kept from one image at most
+# Why a training is refused when the train split holds no hard negative
+# (2026-12-10): the head would never see ground with nothing on it.
+NO_GROUND_TO_LEARN = (
+    "no hard negatives to learn from: no labelled image has ground half a "
+    "square or more from its labels - try a smaller square, or label larger "
+    "images")
 MINED_FLOOR = 0.2               # a mistake is at least this sure
 NAMER_PER_CLASS = 500           # labels of a class the second look learns
 LOOK_BATCH = 32                 # labels' snippets described at once
@@ -94,7 +100,8 @@ class Settings:
         """Settings from remembered ones: a value that cannot be one is
         left at its default (2026-12-09: an infinite number escaped as
         OverflowError, and a key such as "__class__" passed for a
-        setting)."""
+        setting; 2026-12-10: a NaN ratio or threshold passed, "false"
+        read as true, and a negative seed made every training fail)."""
         out = cls()
         if not isinstance(data, dict):
             return out
@@ -110,12 +117,16 @@ class Settings:
                     value = [str(v) for v in value] \
                         if isinstance(value, list) else current
                 elif isinstance(current, bool):
-                    value = bool(value)
+                    value = _strict_bool(value)
+                    if value is None:
+                        continue
                 else:
                     value = type(current)(value)
             except (TypeError, ValueError, OverflowError):
                 continue
             setattr(out, key, value)
+        if not math.isfinite(out.metres):
+            return cls()
         try:
             out.spec()
         except ValueError:
@@ -125,11 +136,29 @@ class Settings:
             out.split = [70, 15, 15]
         out.views = out.views if out.views in (1, 2, 8) else classify.VIEWS
         out.mining = min(max(int(out.mining), 0), 5)
+        if math.isnan(out.ratio):
+            out.ratio = cls.ratio
+        if math.isnan(out.threshold):
+            out.threshold = cls.threshold
+        if not 0 <= out.seed < 2 ** 63:
+            out.seed = cls.seed
         out.ratio = min(max(float(out.ratio), 1.0), 100.0)
         out.batch = min(max(int(out.batch), 8), 4096)
         out.epochs = min(max(int(out.epochs), 1), 1000)
         out.threshold = min(max(float(out.threshold), 0.05), 0.99)
         return out
+
+
+def _strict_bool(value):
+    """A remembered yes or no: True, False, 1, 0, "true", "false" in
+    any case; None for anything else."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    return None
 
 
 # -- the project, read on the GUI thread -------------------------------------
@@ -476,6 +505,10 @@ def _fit_detector(torch, tset, table, classes, settings, spec, rng,
     chosen = choose_rows(table, classes, settings.ratio, rng)
     if not (chosen.split == ts.TRAIN).any():
         raise ValueError("nothing in the training split to learn from")
+    # A head that never sees ground with nothing on it calls everything an
+    # object, and its test-split scores look perfect: refused instead.
+    if not ((chosen.split == ts.TRAIN) & (chosen.y == 0)).any():
+        raise ValueError(NO_GROUND_TO_LEARN)
     progress("Reading the training set", 0, 1)
     X = tset.features(chosen.rows)
     fitted = train.fit_focal(
@@ -512,17 +545,55 @@ def mining_tiles(images, rng, area: float = MINING_AREA) -> list:
     return [(images[i], rect) for i, rect in taken]
 
 
+@dataclass
+class Mistake:
+    """A place mine() may keep: how sure the detector was of something
+    there, where (the resampled picture's pixels, and the image's own),
+    and - once kept - its snippet and description, cut from the tile that
+    found it."""
+    score: float
+    rx: float
+    ry: float
+    x: float
+    y: float
+    chip: np.ndarray | None = None
+    described: np.ndarray | None = None
+
+
+def surest_mistakes(pool: list, reach, most: int = MINED_PER_IMAGE) -> list:
+    """The surest of ``pool`` (Mistake), at most ``most``, none within
+    ``reach`` (across, down, in the image's pixels) of a surer one kept;
+    equal scores in the pool's order."""
+    kept: list = []
+    for m in sorted(pool, key=lambda m: -m.score):
+        if len(kept) >= most:
+            break
+        if kept and not update._far_px([m.x], [m.y], [k.x for k in kept],
+                                       [k.y for k in kept], reach)[0]:
+            continue
+        kept.append(m)
+    return kept
+
+
 def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
          settings: Settings, rng, progress=None, should_stop=None,
          area: float = MINING_AREA) -> int:
-    """The detector's mistakes on scan tiles of the fully labelled images
-    (mining_tiles: ``area`` resampled pixels taken at random): the places
-    it is at least MINED_FLOOR sure of, more than KEEP_AWAY of a snippet
-    from every label and from the hard negatives already there, at most
-    MINED_PER_IMAGE of an image, surest first - added to the file as hard
-    negatives, split like the rest. A mistake's snippet and description
-    are cut from the tile that found it, as the scan saw it. Returns how
-    many."""
+    """The detector's surest mistakes on scan tiles of the fully labelled
+    images (mining_tiles: ``area`` resampled pixels taken at random),
+    added to the file as hard negatives, split like the rest. A mistake
+    is a place it is at least MINED_FLOOR sure of, more than KEEP_AWAY of
+    a snippet from every label and from the hard negatives already there.
+    Every tile of an image is looked at, and the image keeps its
+    MINED_PER_IMAGE surest, none within KEEP_AWAY of a surer one
+    (surest_mistakes, after each tile: one dropped is not taken back),
+    written top to bottom - an order two near-equal scores cannot swap,
+    so the splits drawn do not hang on them. A mistake's snippet and
+    description are cut from the tile that found it, as the scan saw it.
+    Returns how many.
+
+    2026-12-10 (Ryan: mining always trains on the most confident errors):
+    before, an image kept the first it met in tile order, and once it had
+    MINED_PER_IMAGE its other tiles were not looked at."""
     progress = progress or (lambda text, done, total: None)
     complete = [f for f in facts.images if f.complete]
     tiles = mining_tiles(complete, rng, area)
@@ -539,21 +610,19 @@ def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
         by_image.setdefault(id(f), (f, []))[1].append(rect)
     added, done = 0, 0
     for f, rects in by_image.values():
-        rows, chips, described = [], [], []
+        kept: list = []
         try:
             with f.source().resampled() as reader:
                 xs, ys = scan.grid_axes(reader, step)
                 reach = update.keep_away_px(f, settings.pixels)
                 nx, ny = f.near()
-                there = list(held.get(f.path, []))
+                there = held.get(f.path, [])
                 for rect in rects:
                     if should_stop is not None and should_stop():
                         raise train.Stopped()
                     done += 1
                     progress(f"Looking for mistakes on {f.name} (square "
                              f"{done} of {len(tiles)})", done - 1, len(tiles))
-                    if len(rows) >= MINED_PER_IMAGE:
-                        continue
                     grid = scan.tile_grid(torch, trunk, detector, reader,
                                           rect, xs, ys, keep_rgb=True)
                     if grid is None:
@@ -571,30 +640,39 @@ def mine(torch, trunk, detector, tset, facts: update.Facts, classes,
                         far &= update._far_px(px, py,
                                               [q[0] for q in there],
                                               [q[1] for q in there], reach)
-                    keep = np.flatnonzero(far)[:MINED_PER_IMAGE - len(rows)]
-                    if not len(keep):
+                    fresh = [Mistake(float(found[k][2]), float(rx[k]),
+                                     float(ry[k]), float(px[k]), float(py[k]))
+                             for k in np.flatnonzero(far)]
+                    if not fresh:
                         continue
-                    rows += [ts.NewRow(f.path, float(px[k]), float(py[k]),
-                                       ts.HARD_NEGATIVE, ts.MISTAKE)
-                             for k in keep]
-                    there += [(float(px[k]), float(py[k])) for k in keep]
-                    chips.append(grid.tile.chips(settings.pixels, rx[keep],
-                                                 ry[keep]))
-                    described.append(grid.tile.pooled(settings.pixels,
-                                                      rx[keep], ry[keep]))
+                    kept = surest_mistakes(kept + fresh, reach,
+                                           MINED_PER_IMAGE)
+                    new = [m for m in kept if m.chip is None]
+                    if not new:
+                        continue
+                    cx = np.array([m.rx for m in new])
+                    cy = np.array([m.ry for m in new])
+                    chips = grid.tile.chips(settings.pixels, cx, cy)
+                    described = grid.tile.pooled(settings.pixels, cx, cy)
+                    for m, chip, d in zip(new, chips, described):
+                        m.chip, m.described = chip.copy(), d.copy()
         except train.Stopped:
             raise
         except Exception:  # noqa: BLE001 - an unreadable image is passed by
             continue
-        if not rows:
+        if not kept:
             continue
+        kept.sort(key=lambda m: (m.y, m.x))
+        rows = [ts.NewRow(f.path, m.x, m.y, ts.HARD_NEGATIVE, ts.MISTAKE)
+                for m in kept]
         current = tset.table()
         splits = ts.assign_splits([r.class_name for r in rows],
                                   [""] * len(rows), ts.split_counts(current),
                                   {}, settings.shares(), rng)
         for row, s_ in zip(rows, splits):
             row.split = int(s_)
-        tset.append(rows, np.concatenate(chips), np.concatenate(described),
+        tset.append(rows, np.stack([m.chip for m in kept]),
+                    np.stack([m.described for m in kept]),
                     {f.path: f.mark})
         added += len(rows)
     progress("Looking for mistakes", len(tiles), len(tiles))
@@ -627,7 +705,8 @@ def _fit_namer(torch, trunk, tset, table, classes, settings, rng, progress,
         progress("Describing the labels' snippets for the second look",
                  start, len(todo))
         part = todo[start:start + LOOK_BATCH]
-        views = classify.describe(torch, trunk, tset.images(part), ts.VIEWS)
+        views = classify.describe(torch, trunk, tset.images(part), ts.VIEWS,
+                                  should_stop=should_stop)
         tset.add_looks(part, np.stack(views, axis=1))
     looks = tset.looks(chosen)
     rows = [r for r in chosen if r in looks]
@@ -668,7 +747,7 @@ def _scan_one(torch, trunk, detector, namer, source, spec, threshold,
                                   reader=reader)
         if namer is not None and found:
             classify.name_proposals(torch, trunk, namer, reader, found,
-                                    spec.pixels)
+                                    spec.pixels, should_stop)
     return found
 
 

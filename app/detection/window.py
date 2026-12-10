@@ -1,41 +1,49 @@
 """Labels > Find Objects...: train a detector on the project's labels and
 run it on the images nobody has labelled (2026-12-09).
 
-The window has two halves. **The detector**: the square of ground it
-looks at, in metres, and the snippet size it is resampled to, in pixels;
-the classes it learns (any class with MIN_LABELS labels, each of which
-can be left out); the second look at each proposal's class; the training
-set (Ryan, 2026-12-09) - the HDF5 file of snippets it learns from, beside
-the project unless another is chosen, with its split shares, the most
-hard negatives a label, the batch size, the epochs at most and the
-mining rounds; Train, and Save / Load Weights. The trained detector is
-kept beside the project and read back when the window opens, and the
-window says when the labels have changed since it was trained, and how
-it scored on the test split. **Finding objects**: the threshold, and
-one way to run it - over the selected group's images nobody has
-labelled. (A run near a picked object and a look at each image a cycle
-shows were taken out the same day, Ryan: looking while cycling slowed
-the labelling.) Proposals go into the file beside the project, which
-Model Review opens; nothing goes into the project until a person
-accepts it there.
+The window goes in three steps, top to bottom (laid out so, 2026-12-10):
 
-The work runs on a thread of its own with progress and Stop; the main
-window supplies the project, its path and the selected group's images,
-and opens Model Review.
+1. **What to look for**: the square of ground the detector looks at, in
+   metres, and the snippet size it is resampled to, in pixels; the classes
+   it learns (any class with MIN_LABELS labels, each of which can be left
+   out); the second look at each proposal's class, and its views.
+2. **Train the detector**: a card saying where the detector stands
+   (trained, out of date since the labels or settings changed, or not
+   trained), on what it was trained, and how it scored on the test split,
+   figure by figure; Train, Load / Save Weights; and the training options,
+   folded away unless asked for - the training set (Ryan, 2026-12-09: the
+   HDF5 file of snippets it learns from, beside the project unless another
+   is chosen), its split shares, the most hard negatives a label, the batch
+   size, the epochs at most and the mining rounds. The trained detector is
+   kept beside the project and read back when the window opens.
+3. **Find objects**: the threshold, and one way to run it - over the
+   selected group's images nobody has labelled. (A run near a picked
+   object and a look at each image a cycle shows were taken out on
+   2026-12-09, Ryan: looking while cycling slowed the labelling.)
+   Proposals go into the file beside the project, which Model Review
+   opens; nothing goes into the project until a person accepts it there.
+
+The work runs on a thread of its own, its progress in the bar at the foot
+with Stop beside it; the main window supplies the project, its path and
+the selected group's images, and opens Model Review.
 """
 from __future__ import annotations
 
 import json
+import math
 import statistics
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QPointF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
-                             QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-                             QLabel, QListWidget, QListWidgetItem,
-                             QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
-                             QWidget)
+                             QFileDialog, QFormLayout, QFrame, QGridLayout,
+                             QHBoxLayout, QLabel, QListWidget,
+                             QListWidgetItem, QProgressBar, QPushButton,
+                             QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
+from ..collapsible import CollapsibleSection
 from ..model_review.ledger import DEFAULT_TOLERANCE_PX
 from ..settings_scope import settings as app_settings
 from . import detections, session, trainingset, update
@@ -44,6 +52,7 @@ from .train import PATIENCE, Stopped
 
 _SETTINGS_KEY = "detection/settings"
 _SETS_KEY = "detection/training_sets"      # project path -> chosen file
+_OPTIONS_KEY = "detection/options_open"    # the training options shown
 CLOSE_WAIT_MS = 5000            # closing waits this long for the work
 FIT_STEP = 8                    # the least the window grows by at a time
 TRAIN, SCAN, LOAD, UPDATE, WEIGHTS = ("train", "scan", "load", "update",
@@ -51,6 +60,28 @@ TRAIN, SCAN, LOAD, UPDATE, WEIGHTS = ("train", "scan", "load", "update",
 VIEW_CHOICES = ((8, "8 - any angle (overhead imagery)"),
                 (2, "2 - upright, and mirrored"),
                 (1, "1 - as it is"))
+
+# Where the detector stands (DetectorCard.state).
+UNSAVED, UNTRAINED, TRAINED, OUT_OF_DATE = ("unsaved", "untrained",
+                                            "trained", "out of date")
+DOT = " · "                # between the parts of a line of facts
+GREEN, AMBER = "#2e7d32", "#b26a00"
+
+FIGURE_TIPS = {
+    "Average precision": "How well its sureness puts the objects before the "
+                         "empty ground, from 0 to 1:\nthe one figure to "
+                         "compare detectors by.",
+    "Found": "Of the labels in the test split, the share it proposes\n"
+             "(recall).",
+    "Precision": "Of what it proposes in the test split, the share that is\n"
+                 "a labelled object.",
+    "False alarms": "Of the hard negatives in the test split - ground with\n"
+                    "nothing on it - the share it takes for an object.",
+    "Class right": "Of the labels it finds, the share it gives the right "
+                   "class.",
+    "Second look": "Of the labels, the share the second look gives the\n"
+                   "right class.",
+}
 
 
 def review_tolerance() -> float:
@@ -60,6 +91,196 @@ def review_tolerance() -> float:
                                           DEFAULT_TOLERANCE_PX))
     except (TypeError, ValueError):
         return float(DEFAULT_TOLERANCE_PX)
+
+
+# -- the detector's card ------------------------------------------------------
+
+@dataclass
+class DetectorCard:
+    """What the window's detector card shows (detector_card)."""
+    state: str = UNTRAINED
+    headline: str = ""          # "Trained", "Out of date", "Not trained yet"
+    when: str = ""              # "2026-12-09 10:00 UTC"
+    details: str = ""           # "12 labels from 1 image · boat · ..."
+    note: str = ""              # what to do next, or ""
+    scored_on: str = ""         # "Test split: 90 labels and 900 ..."
+    figures: list = field(default_factory=list)     # (name, value)
+    classes: list = field(default_factory=list)     # (name, labels, found,
+    #                                                  precision)
+
+
+def _plural(n, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _number(values, key) -> "float | None":
+    """values[key] where it is a finite number (not a bool), else None."""
+    if not isinstance(values, dict):
+        return None
+    value = values.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _percent(values, key) -> str:
+    value = _number(values, key)
+    return "-" if value is None else f"{value:.0%}"
+
+
+def _count(values, key) -> str:
+    value = _number(values, key)
+    return "-" if value is None else f"{value:g}"
+
+
+def _trained_when(stamp: str) -> str:
+    """"2026-12-09T10:00:00Z" -> "2026-12-09 10:00 UTC"; what is not
+    such a time is shown as it is."""
+    if len(stamp) >= 16 and stamp[10] == "T":
+        return f"{stamp[:10]} {stamp[11:16]} UTC"
+    return stamp
+
+
+def detector_card(model, saved: bool, changed: bool) -> DetectorCard:
+    """The card for ``model`` (model.Model, or None). A file's scores are
+    read as they are: a figure it lacks is "-", never an error."""
+    if model is None:
+        if not saved:
+            return DetectorCard(UNSAVED, "Not saved", note=(
+                "Save the project first: the detector and its proposals are "
+                "kept beside it."))
+        return DetectorCard(UNTRAINED, "Not trained yet",
+                            note="Tick the classes to learn, then Train.")
+    card = DetectorCard(OUT_OF_DATE if changed else TRAINED,
+                        "Out of date" if changed else "Trained",
+                        _trained_when(model.trained_at or ""))
+    if changed:
+        card.note = ("The labels or settings have changed since: train "
+                     "again to learn from them.")
+    counts = model.counts if isinstance(model.counts, dict) else {}
+
+    def count(key, word):
+        n = _number(counts, key)
+        if n is None:
+            return _plural(0, word)
+        return _plural(int(n), word) if n == int(n) else f"{n:g} {word}s"
+    card.details = (
+        f"{count('labels', 'label')} from {count('images', 'image')}{DOT}"
+        f"{', '.join(model.classes)}{DOT}{model.spec.metres:g} m square at "
+        f"{model.spec.pixels} px"
+        + (f"{DOT}second look" if model.namer is not None else ""))
+    scores = model.scores if isinstance(model.scores, dict) else {}
+    d = scores.get("detector")
+    if not isinstance(d, dict) or not d:
+        return card
+    threshold = _number(d, "threshold")
+    card.scored_on = (
+        f"Test split: {_plural(int(_number(d, 'labels') or 0), 'label')} and "
+        f"{_plural(int(_number(d, 'hard_negatives') or 0), 'hard negative')}"
+        + (f", proposing at {threshold:.2f}" if threshold is not None
+           else ""))
+    ap = _number(d, "average_precision")
+    card.figures = [("Average precision", "-" if ap is None else f"{ap:.2f}"),
+                    ("Found", _percent(d, "recall")),
+                    ("Precision", _percent(d, "precision")),
+                    ("False alarms", _percent(d, "false_alarms")),
+                    ("Class right", _percent(d, "class_right"))]
+    namer = scores.get("namer")
+    if isinstance(namer, dict) and (_number(namer, "labels") or 0) > 0:
+        card.figures.append(("Second look", _percent(namer, "right")))
+    per_class = d.get("classes")
+    if isinstance(per_class, dict) and len(per_class) > 1:
+        order = {name: k for k, name in enumerate(model.classes)}
+        rows = sorted(per_class.items(),
+                      key=lambda item: order.get(item[0], len(order)))
+        card.classes = [(name, _count(entry, "labels"),
+                         _percent(entry, "recall"),
+                         _percent(entry, "precision"))
+                        for name, entry in rows]
+    return card
+
+
+def options_text(settings: session.Settings) -> str:
+    """The training options in a line, for their folded header: "split 70
+    / 15 / 15 · 10x negatives · batch 64 · 100 epochs · mining 1"."""
+    train, validate, test = settings.split
+    return (f"split {train} / {validate} / {test}{DOT}"
+            f"{settings.ratio:.0f}x negatives{DOT}batch {settings.batch}"
+            f"{DOT}{_plural(settings.epochs, 'epoch')}{DOT}"
+            f"mining {settings.mining}")
+
+
+# -- the look -------------------------------------------------------------------
+
+def muted_colour(widget: QWidget) -> str:
+    """Text a step quieter than the window's: what explains, not what is
+    set. Mixed from the palette, so it reads on a light or dark one."""
+    palette = widget.palette()
+    text, back = (palette.color(QPalette.WindowText),
+                  palette.color(QPalette.Window))
+
+    def mix(a, b):
+        return round(a + (b - a) * 0.45)
+    return QColor(mix(text.red(), back.red()), mix(text.green(), back.green()),
+                  mix(text.blue(), back.blue())).name()
+
+
+def dot_pixmap(colour: str, size: int = 10) -> QPixmap:
+    """A filled circle in ``colour``: the card's state at a glance."""
+    pixmap = QPixmap(size * 2, size * 2)
+    pixmap.setDevicePixelRatio(2.0)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(colour))
+    painter.drawEllipse(QPointF(size / 2, size / 2), size / 2 - 0.5,
+                        size / 2 - 0.5)
+    painter.end()
+    return pixmap
+
+
+def make_primary(button: QPushButton):
+    """The button of a step that moves the work on (Train, Find): in the
+    palette's highlight while it can be pressed, plain when not."""
+    palette = button.palette()
+    high = palette.color(QPalette.Highlight)
+    text = palette.color(QPalette.HighlightedText)
+    button.setObjectName("primary")
+    button.setStyleSheet(
+        f"QPushButton#primary {{ background: {high.name()}; "
+        f"color: {text.name()}; border: 1px solid {high.darker(115).name()};"
+        f" border-radius: 4px; padding: 5px 18px; font-weight: bold; }}"
+        f"QPushButton#primary:hover {{ background: "
+        f"{high.lighter(112).name()}; }}"
+        f"QPushButton#primary:pressed {{ background: "
+        f"{high.darker(112).name()}; }}"
+        f"QPushButton#primary:disabled {{ background: palette(button); "
+        f"color: palette(mid); border: 1px solid palette(mid); }}")
+
+
+class WrappedLabel(QLabel):
+    """Wrapped text that asks for the height its text takes at the width
+    it has. A plain wrapped QLabel asks for its text wrapped at a narrow
+    width - lines more than it needs beside the boxes - and a layout hands
+    it that room before its stretch gets any, leaving gaps under it."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.width() > 0:
+            hint.setHeight(max(self.heightForWidth(self.width()),
+                               self.minimumHeight()))
+        return hint
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
 
 
 class Worker(QThread):
@@ -123,6 +344,8 @@ class FindObjectsWindow(QWidget):
         self._torch_reason = None       # why training cannot run, or None
         self._torch_known = False
         self._probing = False
+        self._opening_options = False   # opened for a training set's fault
+        self.card_state = UNTRAINED
         self._build()
         self._restore()
         self._probe = QTimer(self)
@@ -132,14 +355,64 @@ class FindObjectsWindow(QWidget):
 
     # -- layout ---------------------------------------------------------------
 
+    def _name(self, text: str) -> QLabel:
+        """A row's name, as wide as the widest, so that the three steps'
+        boxes line up."""
+        label = QLabel(text)
+        label.setMinimumWidth(self._name_width)
+        return label
+
+    def _muted(self, label: QLabel) -> QLabel:
+        label.setStyleSheet(f"color: {self._muted_colour};")
+        return label
+
+    def _wrapped(self, text: str = "", muted: bool = False) -> QLabel:
+        """Text wrapped to the room there is. Its least height is a line:
+        Qt's own least is the text wrapped at a narrow width, lines taller
+        than it is beside the boxes, which left gaps under it (_fit_height
+        grows the window when the text is cut short instead)."""
+        label = WrappedLabel(text)
+        label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setMinimumHeight(label.fontMetrics().height())
+        return self._muted(label) if muted else label
+
+    def _step(self, layout: QVBoxLayout, title: str):
+        """A step's heading: "1  What to look for", bold, a rule after."""
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 6, 0, 0)
+        label = QLabel(title)
+        font = QFont(label.font())
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() * 1.08)
+        label.setFont(font)
+        row.addWidget(label)
+        rule = QFrame()
+        rule.setFrameShape(QFrame.HLine)
+        rule.setFrameShadow(QFrame.Sunken)
+        row.addWidget(rule, 1)
+        layout.addLayout(row)
+
+    def _form(self, layout: QVBoxLayout) -> QFormLayout:
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        layout.addLayout(form)
+        return form
+
     def _build(self):
+        self._muted_colour = muted_colour(self)
+        self._name_width = self.fontMetrics().horizontalAdvance(
+            "Hard negatives") + 12
         layout = QVBoxLayout(self)
-        self.torch_label = QLabel("Looking for PyTorch...")
-        self.torch_label.setWordWrap(True)
+        layout.setSpacing(6)
+        self.torch_label = self._wrapped("Looking for PyTorch...", muted=True)
         layout.addWidget(self.torch_label)
 
-        box = QGroupBox("The detector")
-        form = QFormLayout(box)
+        # 1 -- what to look for ---------------------------------------------
+        self._step(layout, "1   What to look for")
+        form = self._form(layout)
         square = QHBoxLayout()
         self.metres = QDoubleSpinBox()
         self.metres.setRange(0.5, 100000.0)
@@ -162,10 +435,8 @@ class FindObjectsWindow(QWidget):
         square.addWidget(QLabel("resampled to"))
         square.addWidget(self.pixels)
         square.addStretch(1)
-        form.addRow("Square", square)
-        self.hint = QLabel("")
-        self.hint.setWordWrap(True)
-        self.hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form.addRow(self._name("Square"), square)
+        self.hint = self._wrapped(muted=True)
         form.addRow("", self.hint)
         for spin in (self.metres, self.pixels):
             spin.valueChanged.connect(lambda _v: self._on_square())
@@ -176,13 +447,14 @@ class FindObjectsWindow(QWidget):
             f"{session.MIN_LABELS} labels; untick one to leave it out.")
         self.classes.setMaximumHeight(130)
         self.classes.setMinimumHeight(4 * self.fontMetrics().height())
-        form.addRow("Classes", self.classes)
+        self.classes.itemChanged.connect(lambda _item: self._show_model())
+        form.addRow(self._name("Classes"), self.classes)
 
-        look = QHBoxLayout()
-        self.second_look = QCheckBox("Second look at each proposal's class")
+        self.second_look = QCheckBox("Name each proposal's class again")
         self.second_look.setToolTip(
             "Name each proposal's class again from its own snippet,\n"
             "enlarged - better at telling classes apart.")
+        form.addRow(self._name("Second look"), self.second_look)
         self.views = QComboBox()
         for views, text in VIEW_CHOICES:
             self.views.addItem(text, views)
@@ -190,12 +462,151 @@ class FindObjectsWindow(QWidget):
             "The turns of a snippet it learns from and looks at. 8 for\n"
             "objects at any angle, as on overhead imagery; 2 when objects\n"
             "are always upright.")
+        self.views.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.second_look.toggled.connect(self.views.setEnabled)
-        look.addWidget(self.second_look)
-        look.addWidget(self.views)
-        look.addStretch(1)
-        form.addRow("", look)
+        self.second_look.toggled.connect(lambda _on: self._show_model())
+        self.views.currentIndexChanged.connect(lambda _i: self._show_model())
+        form.addRow(self._name("Views"), self.views)
 
+        # 2 -- train the detector -------------------------------------------
+        self._step(layout, "2   Train the detector")
+        layout.addWidget(self._build_card())
+        train_row = QHBoxLayout()
+        self.train_button = QPushButton("Train")
+        make_primary(self.train_button)
+        self.train_button.setToolTip(
+            "Bring the training set up to date with the project's labels and\n"
+            "learn from it. An image with any label counts as fully labelled:\n"
+            "everything away from its labels is a hard negative.")
+        self.train_button.clicked.connect(self.train)
+        train_row.addWidget(self.train_button)
+        self.load_weights_button = QPushButton("Load Weights...")
+        self.load_weights_button.setToolTip(
+            "Use a detector saved before, without training: it is kept\n"
+            "beside the project in place of the one there.")
+        self.load_weights_button.clicked.connect(self.load_weights)
+        train_row.addWidget(self.load_weights_button)
+        self.save_weights_button = QPushButton("Save Weights...")
+        self.save_weights_button.setToolTip(
+            "Keep the trained detector in a file of your choosing, to load\n"
+            "into this or another project later.")
+        self.save_weights_button.clicked.connect(self.save_weights)
+        train_row.addWidget(self.save_weights_button)
+        train_row.addStretch(1)
+        layout.addLayout(train_row)
+        layout.addWidget(self._build_options())
+
+        # 3 -- find objects --------------------------------------------------
+        self._step(layout, "3   Find objects")
+        rform = self._form(layout)
+        self.threshold = QDoubleSpinBox()
+        self.threshold.setRange(0.05, 0.99)
+        self.threshold.setSingleStep(0.05)
+        self.threshold.setDecimals(2)
+        self.threshold.setKeyboardTracking(False)
+        self.threshold.setToolTip(
+            "Propose a place where the detector is at least this sure\n"
+            "something is there. Lower finds more, with more false alarms.")
+        propose = QHBoxLayout()
+        propose.addWidget(self.threshold)
+        propose.addWidget(self._muted(QLabel("sure or more")))
+        propose.addStretch(1)
+        rform.addRow(self._name("Propose at"), propose)
+        buttons = QHBoxLayout()
+        self.group_button = QPushButton("Find in Selected Group")
+        make_primary(self.group_button)
+        self.group_button.setToolTip(
+            "Look at every image of the selected group that is not fully\n"
+            "labelled, then open the proposals in Model Review.")
+        self.group_button.clicked.connect(self.run_group)
+        buttons.addWidget(self.group_button)
+        self.review_button = QPushButton("Open in Model Review")
+        self.review_button.setToolTip(
+            "The proposals file beside the project, every run's proposals\n"
+            "with what was said of them.")
+        self.review_button.clicked.connect(self.open_in_review)
+        buttons.addWidget(self.review_button)
+        buttons.addStretch(1)
+        rform.addRow("", buttons)
+        # Spare height below, not spread between the rows above.
+        layout.addStretch(1)
+
+        # The work: its bar with Stop at the end, what it said, Close.
+        rule = QFrame()
+        rule.setFrameShape(QFrame.HLine)
+        rule.setFrameShadow(QFrame.Sunken)
+        layout.addWidget(rule)
+        work = QHBoxLayout()
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setFormat("%v / %m")
+        self.progress.setTextVisible(False)
+        work.addWidget(self.progress, 1)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop)
+        work.addWidget(self.stop_button)
+        layout.addLayout(work)
+        self.status = self._wrapped()
+        layout.addWidget(self.status)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        self.close_button = QPushButton("Close")
+        self.close_button.clicked.connect(self.close)
+        bottom.addWidget(self.close_button)
+        layout.addLayout(bottom)
+        self.resize(580, 640)
+
+    def _build_card(self) -> QFrame:
+        """The detector's card: a dot and a word for where it stands, when
+        and on what it was trained, what to do next, and its test-split
+        figures (filled by _show_model)."""
+        self.card = QFrame()
+        self.card.setObjectName("detectorCard")
+        self.card.setStyleSheet(
+            "QFrame#detectorCard { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 6px; }")
+        box = QVBoxLayout(self.card)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.card_dot = QLabel()
+        head.addWidget(self.card_dot)
+        self.card_headline = QLabel()
+        bold = QFont(self.card_headline.font())
+        bold.setBold(True)
+        self.card_headline.setFont(bold)
+        head.addWidget(self.card_headline)
+        self.card_when = self._muted(QLabel())
+        head.addWidget(self.card_when)
+        head.addStretch(1)
+        box.addLayout(head)
+        self.card_details = self._wrapped()
+        box.addWidget(self.card_details)
+        self.card_note = self._wrapped()
+        box.addWidget(self.card_note)
+        self.card_scored_on = self._wrapped(muted=True)
+        box.addWidget(self.card_scored_on)
+        self.figures = QGridLayout()
+        self.figures.setHorizontalSpacing(14)
+        self.figures.setVerticalSpacing(0)
+        box.addLayout(self.figures)
+        self.per_class = QGridLayout()
+        self.per_class.setHorizontalSpacing(14)
+        self.per_class.setVerticalSpacing(2)
+        box.addLayout(self.per_class)
+        return self.card
+
+    def _build_options(self) -> CollapsibleSection:
+        """The training options, folded away unless asked for; folded, the
+        header says what they are set to."""
+        content = QWidget()
+        form = QFormLayout(content)
+        form.setContentsMargins(4, 4, 0, 4)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         set_row = QHBoxLayout()
         self.set_name = QLabel("")
         self.set_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -217,11 +628,8 @@ class FindObjectsWindow(QWidget):
             "round them, without training (Train does this first).")
         self.update_button.clicked.connect(self.update_training_set)
         set_row.addWidget(self.update_button)
-        form.addRow("Training set", set_row)
-        self.set_label = QLabel("")
-        self.set_label.setWordWrap(True)
-        self.set_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.set_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow(self._name("Training set"), set_row)
+        self.set_label = self._wrapped(muted=True)
         form.addRow("", self.set_label)
 
         split = QHBoxLayout()
@@ -246,132 +654,59 @@ class FindObjectsWindow(QWidget):
         for widget in (self.train_share, self.validate_share,
                        self.test_share):
             widget.setToolTip(tip)
-        form.addRow("Split", split)
+        form.addRow(self._name("Split"), split)
 
-        negatives = QHBoxLayout()
+        def boxed(spin, after: str) -> QHBoxLayout:
+            row = QHBoxLayout()
+            row.addWidget(spin)
+            row.addWidget(QLabel(after))
+            row.addStretch(1)
+            return row
+
         self.ratio = QDoubleSpinBox()
         self.ratio.setRange(1.0, 100.0)
         self.ratio.setDecimals(0)
         self.ratio.setSuffix(" x")
-        self.ratio.setKeyboardTracking(False)
         self.ratio.setToolTip(
             "Hard negatives - ground away from the labels on fully labelled\n"
             "images, ignored proposals, and its own mistakes - at most this\n"
             "many times the labels, in each split.")
-        negatives.addWidget(self.ratio)
-        negatives.addWidget(QLabel("the labels at most"))
-        negatives.addStretch(1)
-        form.addRow("Hard negatives", negatives)
-
-        learning = QHBoxLayout()
+        form.addRow(self._name("Hard negatives"),
+                    boxed(self.ratio, "the labels at most"))
         self.batch = QSpinBox()
         self.batch.setRange(8, 4096)
         self.batch.setToolTip("Snippets in each step of learning.")
+        form.addRow(self._name("Batch"), boxed(self.batch, "snippets a step"))
         self.epochs = QSpinBox()
         self.epochs.setRange(1, 1000)
         self.epochs.setToolTip(
             "Passes over the training split at most: it stops sooner when\n"
             f"the validation loss has not improved for {PATIENCE} passes,\n"
             "and keeps the best pass.")
+        form.addRow(self._name("Epochs"), boxed(self.epochs, "at most"))
         self.mining = QSpinBox()
         self.mining.setRange(0, 5)
         self.mining.setToolTip(
             "After learning, look at fully labelled images for places it is\n"
             "sure of away from every label - its mistakes - add them to the\n"
             "training set as hard negatives and learn again; this many times.")
-        for spin in (self.batch, self.epochs, self.mining):
+        form.addRow(self._name("Mining"),
+                    boxed(self.mining, "rounds of looking for its own "
+                                       "mistakes"))
+        for spin in (self.train_share, self.validate_share, self.ratio,
+                     self.batch, self.epochs, self.mining):
             spin.setKeyboardTracking(False)
-        learning.addWidget(QLabel("batch"))
-        learning.addWidget(self.batch)
-        learning.addWidget(QLabel("epochs at most"))
-        learning.addWidget(self.epochs)
-        learning.addWidget(QLabel("mining rounds"))
-        learning.addWidget(self.mining)
-        learning.addStretch(1)
-        form.addRow("Learning", learning)
+            spin.valueChanged.connect(lambda _v: self._on_options())
 
-        train_row = QHBoxLayout()
-        self.train_button = QPushButton("Train")
-        self.train_button.setToolTip(
-            "Bring the training set up to date with the project's labels and\n"
-            "learn from it. An image with any label counts as fully labelled:\n"
-            "everything away from its labels is a hard negative.")
-        self.train_button.clicked.connect(self.train)
-        train_row.addWidget(self.train_button)
-        self.save_weights_button = QPushButton("Save Weights...")
-        self.save_weights_button.setToolTip(
-            "Keep the trained detector in a file of your choosing, to load\n"
-            "into this or another project later.")
-        self.save_weights_button.clicked.connect(self.save_weights)
-        train_row.addWidget(self.save_weights_button)
-        self.load_weights_button = QPushButton("Load Weights...")
-        self.load_weights_button.setToolTip(
-            "Use a detector saved before, without training: it is kept\n"
-            "beside the project in place of the one there.")
-        self.load_weights_button.clicked.connect(self.load_weights)
-        train_row.addWidget(self.load_weights_button)
-        train_row.addStretch(1)
-        form.addRow("", train_row)
-        self.model_label = QLabel("Not trained yet.")
-        self.model_label.setWordWrap(True)
-        self.model_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.model_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        form.addRow("", self.model_label)
-        layout.addWidget(box)
-
-        run = QGroupBox("Finding objects")
-        rform = QFormLayout(run)
-        self.threshold = QDoubleSpinBox()
-        self.threshold.setRange(0.05, 0.99)
-        self.threshold.setSingleStep(0.05)
-        self.threshold.setDecimals(2)
-        self.threshold.setKeyboardTracking(False)
-        self.threshold.setToolTip(
-            "Propose a place where the detector is at least this sure\n"
-            "something is there. Lower finds more, with more false alarms.")
-        propose = QHBoxLayout()
-        propose.addWidget(self.threshold)
-        propose.addStretch(1)
-        rform.addRow("Propose at", propose)
-        buttons = QHBoxLayout()
-        self.group_button = QPushButton("In the Selected Group")
-        self.group_button.setToolTip(
-            "Look at every image of the selected group that is not fully\n"
-            "labelled, then open the proposals in Model Review.")
-        self.group_button.clicked.connect(self.run_group)
-        buttons.addWidget(self.group_button)
-        self.review_button = QPushButton("Open in Model Review")
-        self.review_button.setToolTip(
-            "The proposals file beside the project, every run's proposals\n"
-            "with what was said of them.")
-        self.review_button.clicked.connect(self.open_in_review)
-        buttons.addWidget(self.review_button)
-        buttons.addStretch(1)
-        rform.addRow("", buttons)
-        layout.addWidget(run)
-        # Spare height below, not spread between the rows above.
-        layout.addStretch(1)
-
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        layout.addWidget(self.progress)
-        self.status = QLabel("")
-        self.status.setWordWrap(True)
-        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self.status)
-        bottom = QHBoxLayout()
-        self.stop_button = QPushButton("Stop")
-        self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self.stop)
-        bottom.addWidget(self.stop_button)
-        bottom.addStretch(1)
-        self.close_button = QPushButton("Close")
-        self.close_button.clicked.connect(self.close)
-        bottom.addWidget(self.close_button)
-        layout.addLayout(bottom)
-        self.resize(560, 640)
+        self.options = CollapsibleSection(
+            "Training options", content,
+            description="The file the snippets are kept in, and how it "
+                        "learns from them.")
+        self.options_summary = self._muted(QLabel(""))
+        self.options.add_header_widget(self.options_summary)
+        self.options.set_expanded(False)
+        self.options.toggled.connect(self._options_toggled)
+        return self.options
 
     # -- settings ---------------------------------------------------------------
 
@@ -422,6 +757,9 @@ class FindObjectsWindow(QWidget):
         self.epochs.setValue(stored.epochs)
         self.mining.setValue(stored.mining)
         self.threshold.setValue(stored.threshold)
+        self._show_options_summary()
+        self.options.set_expanded(_flag(app_settings().value(_OPTIONS_KEY,
+                                                             False)))
 
     def save_settings(self):
         app_settings().setValue(_SETTINGS_KEY,
@@ -463,29 +801,41 @@ class FindObjectsWindow(QWidget):
                                         self.pixels.value())
 
     def _show_set(self):
+        text, fault = self._set_text()
+        self.set_label.setText(text)
+        self.set_label.setStyleSheet(
+            f"color: {AMBER if fault else self._muted_colour};")
+        if fault and not self.options.is_expanded():
+            # Shown, not left folded away (for now: what was chosen is
+            # kept).
+            self._opening_options = True
+            try:
+                self.options.set_expanded(True)
+            finally:
+                self._opening_options = False
+
+    def _set_text(self) -> tuple:
+        """The training set's line, and whether it is a fault: the file is
+        not a training set, or holds another square."""
         path = self.training_set_path()
         if path is None:
             self.set_name.setText("")
-            self.set_label.setText("")
-            return
+            return "", False
         chosen = bool(self._chosen_sets().get(self._project_path()))
         self.set_name.setText(path.name + ("" if chosen else " (default)"))
         self.set_name.setToolTip(str(path))
         info = trainingset.describe_file(path)
         if info is None:
-            self.set_label.setText(
-                "Not a training set: choose another file." if path.exists()
-                and path.stat().st_size else
-                "Not made yet: Train or Update cuts the snippets into it.")
-            return
+            if path.exists() and path.stat().st_size:
+                return "Not a training set: choose another file.", True
+            return ("Not made yet: Train or Update cuts the snippets into "
+                    "it.", False)
         if (abs(info["metres"] - self.metres.value()) > 1e-6
                 or info["pixels"] != self.pixels.value()):
-            self.set_label.setText(
-                f"It holds {info['metres']:g} m squares at {info['pixels']} "
-                f"px, not the square set above: set the square back, or "
-                f"choose another file.")
-            return
-        self.set_label.setText(describe_held(info))
+            return (f"It holds {info['metres']:g} m squares at "
+                    f"{info['pixels']} px, not the square set above: set the "
+                    f"square back, or choose another file.", True)
+        return describe_held(info), False
 
     def choose_training_set(self):
         project = self._project_path()
@@ -571,6 +921,27 @@ class FindObjectsWindow(QWidget):
     def _on_square(self):
         self._show_hint()
         self._show_set()
+        self._show_model()
+
+    def _on_options(self):
+        """A training option changed: its folded line, and the card (the
+        options are part of what a detector was trained with)."""
+        self._show_options_summary()
+        self._show_model()
+
+    def _show_options_summary(self):
+        if hasattr(self, "options_summary"):
+            self.options_summary.setText(options_text(self.settings()))
+
+    def _options_toggled(self, open_: bool):
+        """The options shown or folded: kept for next time (unless a
+        training set's fault opened them), and the window fitted to what
+        it holds now."""
+        if not self._opening_options:
+            app_settings().setValue(_OPTIONS_KEY, bool(open_))
+        self.options_summary.setVisible(not open_)
+        if self.isVisible():
+            QTimer.singleShot(0, self._fit_to_contents)
 
     def _fill_classes(self):
         project = self._project()
@@ -595,6 +966,13 @@ class FindObjectsWindow(QWidget):
                              f"needs {session.MIN_LABELS})")
             self.classes.addItem(item)
         self.classes.blockSignals(False)
+        # As tall as three to six of its rows; more scroll.
+        rows = min(6, max(3, self.classes.count()))
+        row = (self.classes.sizeHintForRow(0) if self.classes.count()
+               else self.fontMetrics().height() + 4)
+        self.classes.setMaximumHeight(max(
+            self.classes.minimumHeight(),
+            rows * row + 2 * self.classes.frameWidth() + 2))
 
     def _show_hint(self):
         """What the square is on these images, and what the labels'
@@ -629,27 +1007,67 @@ class FindObjectsWindow(QWidget):
         self._model = None
 
     def _show_model(self):
-        model = self._model
-        if model is None:
-            self.model_label.setText(
-                "Not trained yet." if self._project_path() is not None else
-                "Save the project first: the detector and its proposals are "
-                "kept beside it.")
-            return
-        counts = model.counts
-        lines = [f"Trained {model.trained_at.replace('T', ' ').rstrip('Z')} "
-                 f"(UTC) on {counts.get('labels', 0)} labels from "
-                 f"{counts.get('images', 0)} images: "
-                 f"{', '.join(model.classes)}; "
-                 f"{model.spec.metres:g} m square at {model.spec.pixels} px"
-                 f"{', second look' if model.namer is not None else ''}."]
-        summary = session.scores_summary(model.scores)
-        if summary:
-            lines.append(summary + ".")
-        if self._labels_changed():
-            lines.append("The labels or settings have changed since: "
-                         "train again to learn from them.")
-        self.model_label.setText("\n".join(lines))
+        """The detector's card, from the detector read or trained and the
+        project as it is now."""
+        saved = self._project_path() is not None
+        changed = False
+        if self._model is not None:
+            try:
+                changed = self._labels_changed()
+            except Exception:  # noqa: BLE001 - a fault reads as changed
+                changed = True
+        self._fill_card(detector_card(self._model, saved, changed))
+
+    def card_figures(self) -> list:
+        """(name, value) of each figure the card shows, left to right."""
+        shown = []
+        for column in range(self.figures.columnCount()):
+            name = self.figures.itemAtPosition(0, column)
+            value = self.figures.itemAtPosition(1, column)
+            if name is not None and value is not None:
+                shown.append((name.widget().text(), value.widget().text()))
+        return shown
+
+    def _fill_card(self, card: DetectorCard):
+        self.card_state = card.state
+        colour = {TRAINED: GREEN, OUT_OF_DATE: AMBER}.get(
+            card.state, self._muted_colour)
+        self.card_dot.setPixmap(dot_pixmap(colour))
+        self.card_headline.setText(card.headline)
+        self.card_when.setText(card.when)
+        for label, text in ((self.card_details, card.details),
+                            (self.card_note, card.note),
+                            (self.card_scored_on, card.scored_on)):
+            label.setText(text)
+            label.setVisible(bool(text))
+        self.card_note.setStyleSheet(
+            f"color: {AMBER if card.state == OUT_OF_DATE else self._muted_colour};")
+        _clear(self.figures)
+        value_font = QFont(self.font())
+        value_font.setBold(True)
+        value_font.setPointSizeF(value_font.pointSizeF() * 1.35)
+        for column, (name, value) in enumerate(card.figures):
+            tip = FIGURE_TIPS.get(name, "")
+            caption = self._muted(QLabel(name))
+            caption.setToolTip(tip)
+            shown = QLabel(value)
+            shown.setFont(value_font)
+            shown.setToolTip(tip)
+            self.figures.addWidget(caption, 0, column)
+            self.figures.addWidget(shown, 1, column)
+        if card.figures:
+            self.figures.setColumnStretch(len(card.figures), 1)
+        _clear(self.per_class)
+        if card.classes:
+            for column, heading in enumerate(("Class", "Test labels", "Found",
+                                              "Precision")):
+                self.per_class.addWidget(self._muted(QLabel(heading)), 0,
+                                         column)
+            for row, values in enumerate(card.classes, start=1):
+                for column, value in enumerate(values):
+                    self.per_class.addWidget(QLabel(value), row, column)
+            for column, stretch in enumerate((2, 1, 1, 1)):
+                self.per_class.setColumnStretch(column, stretch)
 
     def _labels_changed(self) -> bool:
         if self._model is None:
@@ -680,6 +1098,8 @@ class FindObjectsWindow(QWidget):
         self._torch_reason = text if device is None else None
         self._torch_known = True
         self.torch_label.setText(text)
+        self.torch_label.setStyleSheet(
+            f"color: {self._muted_colour if device is not None else AMBER};")
         self._enable()
         # A detector beside the project waits for PyTorch to be read.
         path = self._project_path()
@@ -739,6 +1159,9 @@ class FindObjectsWindow(QWidget):
             self.progress.setRange(0, total)
             self.progress.setValue(min(done, total))
             self.progress.setTextVisible(True)
+        else:
+            self.progress.setRange(0, 0)        # busy, no count
+            self.progress.setTextVisible(False)
 
     def _on_failed(self, text):
         if self._closing:
@@ -1038,8 +1461,10 @@ class FindObjectsWindow(QWidget):
         window's form shares its height out unevenly (one label more than
         its text, another less), and growing by the whole lack left gaps
         once the form shared again. In steps, until nothing is cut."""
-        labels = [label for label in (self.hint, self.set_label,
-                                      self.model_label, self.status)
+        labels = [label for label in (self.torch_label, self.hint,
+                                      self.set_label, self.card_details,
+                                      self.card_note, self.card_scored_on,
+                                      self.status)
                   if label.isVisible()]
         for _ in range(12):
             gaps = [label.heightForWidth(label.width()) - label.height()
@@ -1051,6 +1476,27 @@ class FindObjectsWindow(QWidget):
             if need <= self.height():
                 return
             self.resize(self.width(), need)
+
+    def _fit_to_contents(self):
+        """As tall as what it holds - the options opened or folded - and
+        no taller than the screen; lifted where it would run off its
+        foot."""
+        layout = self.layout()
+        layout.activate()
+        need = (layout.totalHeightForWidth(self.width())
+                if layout.hasHeightForWidth() else -1)
+        if need < 0:
+            need = self.sizeHint().height()
+        need = min(max(need, self.minimumSizeHint().height()), self._room())
+        self.resize(self.width(), need)
+        screen = self.screen()
+        if screen is not None:
+            room = screen.availableGeometry()
+            frame = self.frameGeometry()
+            if frame.bottom() > room.bottom():
+                self.move(frame.x(), max(room.top(),
+                                         room.bottom() - frame.height()))
+        self._fit_height()
 
     def _room(self) -> int:
         """The tallest the window may grow: the screen less its frame."""
@@ -1092,6 +1538,25 @@ class FindObjectsWindow(QWidget):
                 self._worker = None
         super().closeEvent(event)
         self.closed.emit()
+
+
+def _clear(layout):
+    """Every widget out of ``layout``, and its stretches back to none."""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.deleteLater()
+    for column in range(layout.columnCount()):
+        layout.setColumnStretch(column, 0)
+
+
+def _flag(value) -> bool:
+    """A kept switch: QSettings gives a bool back as "true"/"false"
+    from some stores."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
 
 
 def describe_held(info: dict) -> str:

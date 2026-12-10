@@ -24,6 +24,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .train import Stopped
+
 CELL = 32                       # pixels a side of one cell of the features
 FEATURES = 512
 # ResNet18's ImageNet weights rounded to half precision (and worked in 32
@@ -235,15 +237,18 @@ def read_places(torch, trunk, reader, rxs, rys, size: int,
 
 
 def pooled_chips(torch, trunk, chips: np.ndarray, net_px: int = 0,
-                 batch: int = 64) -> np.ndarray:
+                 batch: int = 64, should_stop=None) -> np.ndarray:
     """(n, 512): each of ``chips`` (n, h, w, 3 uint8) through the trunk
     and averaged over the picture - ResNet18's own pooling - after
-    enlarging it to ``net_px`` (bilinear) when given."""
+    enlarging it to ``net_px`` (bilinear) when given. ``should_stop`` is
+    asked before each batch (train.Stopped)."""
     mean = np.array(IMAGENET_MEAN, np.float32) * 255.0
     std = np.array(IMAGENET_STD, np.float32) * 255.0
     parts = []
     with torch.inference_mode():
         for start in range(0, len(chips), batch):
+            if should_stop is not None and should_stop():
+                raise Stopped()
             x = (chips[start:start + batch].astype(np.float32) - mean) / std
             x = torch.from_numpy(np.ascontiguousarray(x.transpose(0, 3, 1, 2)))
             if net_px and net_px != x.shape[-1]:
