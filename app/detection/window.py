@@ -23,16 +23,20 @@ drop-down shows what it is set to and opens the boxes that set it:
    the file and the options in use, or what is wrong with the file. The
    trained detector is kept beside the project and read back when the
    window opens.
-3. **Find objects**: the threshold, and one way to run it - over the
-   selected group's images nobody has labelled. (A run near a picked
-   object and a look at each image a cycle shows were taken out on
-   2026-12-09, Ryan: looking while cycling slowed the labelling.)
+3. **Find objects**: the threshold; Group - the group of the Layers
+   tree to look in, chosen from a list of the tree's groups (2026-12-11,
+   Ryan: "a drop down that shows the tree level groups and the user
+   selects one there"; until then it was whichever group the Layers panel
+   had selected, which is still what the list starts at); and Find
+   Objects, the run over that group's images nobody has labelled. (A run
+   near a picked object and a look at each image a cycle shows were taken
+   out on 2026-12-09, Ryan: looking while cycling slowed the labelling.)
    Proposals go into the file beside the project, which Model Review
    opens; nothing goes into the project until a person accepts it there.
 
 The work runs on a thread of its own, its progress in the bar at the foot
 with Stop beside it; the main window supplies the project, its path and
-the selected group's images, and opens Model Review.
+the Layers tree's groups with their images, and opens Model Review.
 
 The three steps scroll when the window is shorter than they are; the bar,
 what the work said and Close stay at the foot (asked for 2026-12-10: on
@@ -46,16 +50,18 @@ import math
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 from PyQt5.QtCore import (QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer,
                           pyqtSignal)
 from PyQt5.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPixmap
 from PyQt5.QtWidgets import (QActionGroup, QDoubleSpinBox,
                              QFileDialog, QFormLayout, QFrame, QGridLayout,
-                             QHBoxLayout, QLabel, QListWidget,
+                             QHBoxLayout, QHeaderView, QLabel, QListWidget,
                              QListWidgetItem, QMenu, QProgressBar,
                              QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-                             QStyle, QToolButton, QVBoxLayout, QWidget,
+                             QStyle, QToolButton, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout, QWidget,
                              QWidgetAction)
 
 from ..model_review.ledger import DEFAULT_TOLERANCE_PX
@@ -77,6 +83,9 @@ VIEW_CHOICES = ((8, "any angle (overhead imagery)"),
 CLASSES_FIT = 24                # the Classes drop-down names this much
 CARD_CLASSES_FIT = 40           # and the detector's card this much
 CLASS_ROWS = 8                  # its list shows this many rows; more scroll
+GROUP_FIT = 28                  # the Group drop-down names this much
+GROUP_ROWS = 10                 # its list shows this many rows; more scroll
+NO_GROUP = "Choose a group"     # what it shows until one is chosen
 
 # Where the detector stands (DetectorCard.state).
 UNSAVED, UNTRAINED, TRAINED, OUT_OF_DATE = ("unsaved", "untrained",
@@ -262,6 +271,47 @@ def look_text(second_look: bool, views: int) -> str:
     return _plural(views, "view") if second_look else "Off"
 
 
+@dataclass(frozen=True)
+class GroupRow:
+    """A group of the Layers tree, as the Group drop-down lists it."""
+    path: str                   # in the tree: "survey/pass 1"
+    name: str
+    depth: int                  # 0 at the top of the tree
+    images: int                 # under it, its groups' included
+
+
+class Groups(NamedTuple):
+    """The Layers tree's groups, as the main window gives them: ``rows()``
+    every group, top to bottom (GroupRow); ``images(path)`` the project
+    images of the group at a tree path, each once - None when the tree has
+    no such group; ``selected()`` the tree path of the group selected in
+    the Layers panel, or ""."""
+    rows: Callable
+    images: Callable
+    selected: Callable
+
+
+def group_text(row: "GroupRow | None") -> str:
+    """The Group drop-down: the group by its path in the tree while that
+    fits; else by its name - after dots where it is inside another - cut
+    in the middle where the name alone is too long (a folder's name often
+    ends in what tells it from the next)."""
+    if row is None:
+        return NO_GROUP
+    if len(row.path) <= GROUP_FIT:
+        return row.path
+    text = ("…/" if row.depth else "") + row.name
+    if len(text) > GROUP_FIT:
+        tail = (GROUP_FIT - 1) // 2
+        text = text[:GROUP_FIT - 1 - tail] + "…" + text[len(text) - tail:]
+    return text
+
+
+def images_text(count: int) -> str:
+    """A group's images, in its row of the list: "12 images"."""
+    return _plural(count, "image") if count else "no images"
+
+
 def train_line(set_name: str, fault: str, settings: session.Settings) -> str:
     """The line under Train: the training set's file and the options in
     use, or what is wrong with the file."""
@@ -362,9 +412,11 @@ class DropButton(QToolButton):
     ARROW = 8                   # the arrow's width
     PAD = 9                     # either side of the text
 
-    def __init__(self, text: str = "", field: bool = False, parent=None):
+    def __init__(self, text: str = "", field: bool = False, parent=None,
+                 elide=Qt.ElideRight):
         super().__init__(parent)
         self._field = field
+        self._elide = elide             # where its text is cut, too long
         self._keyed = False             # the focus came by the keyboard
         self.setText(text)
         self.setPopupMode(QToolButton.InstantPopup)
@@ -429,7 +481,7 @@ class DropButton(QToolButton):
                                     -(2 * self.PAD + self.ARROW), 0)
         painter.drawText(room, Qt.AlignVCenter | Qt.AlignLeft,
                          self.fontMetrics().elidedText(
-                             self.text(), Qt.ElideRight, room.width()))
+                             self.text(), self._elide, room.width()))
         pen = QPen(_mixed(ink, back, 0.25), 1.4)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
@@ -457,12 +509,14 @@ class Panel(QMenu):
     nothing: a menu would take it for a choice of its entry, and close."""
 
     def __init__(self, content: QWidget, parent=None, width: int = 0,
-                 boxes: bool = True, first: "QWidget | None" = None):
+                 boxes: bool = True, first: "QWidget | None" = None,
+                 fill: "Callable | None" = None):
         super().__init__(parent)
         self.content = content
         self._width = width             # 0: as wide as it asks to be
         self._boxes = boxes
         self._first = first             # the box the keys go to on opening
+        self._fill = fill               # what it holds, read as it opens
         self._holder = QWidgetAction(self)
         self._holder.setDefaultWidget(content)
         self.addAction(self._holder)
@@ -471,6 +525,8 @@ class Panel(QMenu):
         self.aboutToShow.connect(self.fit)
 
     def fit(self):
+        if self._fill is not None:      # before it is measured
+            self._fill()
         content = self.content
         content.setMinimumSize(0, 0)
         content.setMaximumSize(16777215, 16777215)
@@ -520,6 +576,30 @@ class Panel(QMenu):
             self.close()
             return
         super().keyPressEvent(event)
+
+
+class GroupList(QTreeWidget):
+    """The Group drop-down's list: the Layers tree's groups, a group's own
+    under it and set in from it, its images at the row's end. All of it is
+    always open: there are no arrows to fold a group with."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setColumnCount(2)
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setItemsExpandable(False)
+        self.setIndentation(self.fontMetrics().horizontalAdvance("0") * 2)
+        self.setUniformRowHeights(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setTextElideMode(Qt.ElideMiddle)
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+
+    def drawBranches(self, painter, rect, index):
+        """No arrow, no lines: the setting in says whose a group is."""
 
 
 class StepsArea(QScrollArea):
@@ -596,19 +676,21 @@ def _load_job(path):
 
 class FindObjectsWindow(QWidget):
     """See the module. ``project_getter()`` the project; ``path_getter()``
-    the project file's path, or None unsaved; ``group_images()`` the
-    selected group's images (ImageData)."""
+    the project file's path, or None unsaved; ``groups`` the Layers tree's
+    groups (Groups: their rows, a group's images - ImageData - and the one
+    selected there)."""
 
     open_review = pyqtSignal(str)                  # the proposals file
     closed = pyqtSignal()
 
-    def __init__(self, project_getter, path_getter, group_images,
+    def __init__(self, project_getter, path_getter, groups: Groups,
                  parent=None):
         super().__init__(parent, Qt.Window)
         self.setWindowTitle("Find Objects")
         self._project = project_getter
         self._path = path_getter
-        self._group_images = group_images
+        self._groups = groups
+        self._group: "GroupRow | None" = None   # the Group drop-down's
         self._worker: Worker | None = None
         self._job_kind = ""
         self._job_target = None         # a run's: (proposals file, images)
@@ -633,6 +715,7 @@ class FindObjectsWindow(QWidget):
         self._least_width = 0
         self._build()
         self._restore()
+        self._start_group()
         self._probe = QTimer(self)
         self._probe.setInterval(200)
         self._probe.timeout.connect(self._poll_torch)
@@ -798,15 +881,20 @@ class FindObjectsWindow(QWidget):
         name.setBuddy(self.threshold)
         find_row.addWidget(name)
         find_row.addWidget(self.threshold)
-        find_row.addWidget(self._muted(QLabel("sure or more")))
+        # Said where the row has the room (_fit_find_row).
+        self.sure_words = self._muted(QLabel("sure or more"))
+        find_row.addWidget(self.sure_words)
         find_row.addSpacing(10)
-        self.group_button = QPushButton("Find in Selected Group")
-        make_primary(self.group_button)
-        self.group_button.setToolTip(
-            "Look at every image of the selected group that is not fully\n"
-            "labelled, then open the proposals in Model Review.")
-        self.group_button.clicked.connect(self.run_group)
-        find_row.addWidget(self.group_button)
+        # A path is cut in its middle: its end says which group it is.
+        self.group_drop = DropButton(NO_GROUP, field=True,
+                                     elide=Qt.ElideMiddle)
+        self.group_drop.setMenu(self._build_group())
+        self._named(find_row, "Group", self.group_drop)
+        find_row.addSpacing(4)
+        self.find_button = QPushButton("Find Objects")
+        make_primary(self.find_button)
+        self.find_button.clicked.connect(self.run_group)
+        find_row.addWidget(self.find_button)
         self.review_button = QPushButton("Open in Model Review")
         self.review_button.setToolTip(
             "The proposals file beside the project, every run's proposals\n"
@@ -814,6 +902,7 @@ class FindObjectsWindow(QWidget):
         self.review_button.clicked.connect(self.open_in_review)
         find_row.addWidget(self.review_button)
         find_row.addStretch(1)
+        self._find_row = find_row
         layout.addLayout(find_row)
         # Spare height below, not spread between the rows above.
         layout.addStretch(1)
@@ -850,7 +939,7 @@ class FindObjectsWindow(QWidget):
         self.close_button.clicked.connect(self.close)
         bottom.addWidget(self.close_button)
         layout.addLayout(bottom)
-        self.resize(580, 480)
+        self.resize(620, 480)
 
     # -- what the drop-downs open -----------------------------------------------
 
@@ -899,6 +988,26 @@ class FindObjectsWindow(QWidget):
             f"A class is learnt once it has {session.MIN_LABELS} labels. "
             "Untick one to leave it out.", muted=True))
         return Panel(content, self.classes_drop, self._panel_width * 2 // 3)
+
+    def _build_group(self) -> Panel:
+        """Group: the Layers tree's groups, one to choose - by a press on
+        its row, or the arrow keys and Enter. Filled as it opens: the tree
+        may have changed since."""
+        content = QWidget()
+        box = QVBoxLayout(content)
+        box.setContentsMargins(10, 8, 10, 8)
+        self.groups = GroupList()
+        self.groups.itemClicked.connect(
+            lambda item, _column: self._group_picked(item))
+        self.groups.itemActivated.connect(
+            lambda item, _column: self._group_picked(item))
+        box.addWidget(self.groups)
+        box.addWidget(self._wrapped(
+            "The groups of the Layers panel. A run looks at every image of "
+            "the group, and of the groups in it, that is not fully "
+            "labelled.", muted=True))
+        return Panel(content, self.group_drop, self._panel_width * 3 // 4,
+                     first=self.groups, fill=self._fill_groups)
 
     def _build_look(self) -> Panel:
         """Second look: off, or the views it learns from and looks at."""
@@ -1312,6 +1421,7 @@ class FindObjectsWindow(QWidget):
             return
         self._fill_classes()
         self._show_hint()
+        self._check_group()
         path = self._project_path()
         if path != self._model_for:
             self._forget_model()
@@ -1398,6 +1508,105 @@ class FindObjectsWindow(QWidget):
             rows * self.classes.sizeHintForRow(0)
             + 2 * self.classes.frameWidth() + 2)
         self._show_classes()
+
+    # -- the group to look in ---------------------------------------------------
+
+    def group(self) -> str:
+        """The chosen group's path in the Layers tree; "" with none."""
+        return self._group.path if self._group is not None else ""
+
+    def set_group(self, path: str, rows: "list | None" = None) -> bool:
+        """Choose the group at a tree path. False - and none chosen - when
+        the tree has no such group, or it holds no images."""
+        if rows is None:
+            rows = self._groups.rows()
+        row = next((row for row in rows if row.path == path and row.images),
+                   None)
+        self._show_group(row)
+        return row is not None
+
+    def _start_group(self):
+        """What the drop-down opens at: the group selected in the Layers
+        panel - what a run looked in before there was a list - or the
+        tree's only group; else none, to be chosen."""
+        rows = [row for row in self._groups.rows() if row.images]
+        selected = self._groups.selected()
+        row = next((row for row in rows if row.path == selected), None)
+        if row is None and len(rows) == 1:
+            row = rows[0]
+        self._show_group(row)
+
+    def _check_group(self, rows: "list | None" = None):
+        """The tree may have changed under the choice: a group renamed,
+        moved or removed is not chosen any more; one still there has the
+        images it has now."""
+        if self._group is not None:
+            self.set_group(self._group.path, rows)
+
+    def _show_group(self, row: "GroupRow | None"):
+        self._group = row
+        self.group_drop.setText(group_text(row))
+        if row is None:
+            self.group_drop.setToolTip(
+                "The group of the Layers panel to look in.")
+            self.find_button.setToolTip(
+                "Choose the group to look in first, in Group.")
+        else:
+            self.group_drop.setToolTip(
+                f"{row.path}\n{images_text(row.images)}, those of the "
+                "groups in it included.")
+            self.find_button.setToolTip(
+                f"Look at every image of {row.name} that is not fully\n"
+                "labelled, then open the proposals in Model Review.")
+        self._enable()
+
+    def _fill_groups(self):
+        """The list, from the tree as it is now: a group under the group
+        it is in, its images beside it; one with none greyed. The chosen
+        one is where the keys start."""
+        rows = self._groups.rows()
+        self._check_group(rows)
+        muted = QColor(self._muted_colour)
+        tree = self.groups
+        tree.clear()
+        above, chosen = [], None            # the item at each depth
+        for row in rows:
+            del above[row.depth:]
+            item = QTreeWidgetItem([row.name, images_text(row.images)])
+            item.setData(0, Qt.UserRole, row.path)
+            item.setToolTip(0, row.path)
+            item.setToolTip(1, row.path)
+            item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            item.setForeground(1, muted)
+            if not row.images:
+                item.setFlags(Qt.NoItemFlags)
+            if above:
+                above[-1].addChild(item)
+            else:
+                tree.addTopLevelItem(item)
+            above.append(item)
+            if self._group is not None and row.path == self._group.path:
+                chosen = item
+        if not rows:
+            item = QTreeWidgetItem(["No groups in the Layers panel yet."])
+            item.setFlags(Qt.NoItemFlags)
+            tree.addTopLevelItem(item)
+            item.setFirstColumnSpanned(True)    # once it is in the tree
+        tree.expandAll()
+        # As tall as its rows, up to GROUP_ROWS of them; more scroll.
+        shown = min(GROUP_ROWS, max(len(rows), 1))
+        tree.setFixedHeight(shown * tree.sizeHintForRow(0)
+                            + 2 * tree.frameWidth() + 2)
+        if chosen is not None:          # marked, and brought into sight
+            tree.setCurrentItem(chosen)
+
+    def _group_picked(self, item: QTreeWidgetItem):
+        """A row pressed, or Enter on it: that group, and the list shut."""
+        path = item.data(0, Qt.UserRole)
+        if not path or not (item.flags() & Qt.ItemIsEnabled):
+            return
+        self.set_group(path)
+        self.group_drop.menu().close()
 
     def _show_hint(self):
         """What the square is on these images, and what the labels'
@@ -1549,7 +1758,8 @@ class FindObjectsWindow(QWidget):
         self.default_set_action.setEnabled(
             project and not busy
             and bool(self._chosen_sets().get(self._project_path())))
-        self.group_button.setEnabled(ready and trained and not busy)
+        self.find_button.setEnabled(ready and trained and not busy
+                                    and self._group is not None)
         self.review_button.setEnabled(
             self._project_path() is not None and detections.proposals_path(
                 self._project_path()).exists())
@@ -1856,11 +2066,22 @@ class FindObjectsWindow(QWidget):
         return written
 
     def run_group(self):
-        images = list(self._group_images() or [])
-        if not images:
-            self.status.setText("No group is selected, or it has no images.")
+        """Find Objects: a run over the chosen group's images."""
+        row = self._group
+        if row is None:
+            self.status.setText("Choose the group to look in first.")
             return
-        self._scan(images, "in the selected group")
+        images = self._groups.images(row.path)
+        if images is None:              # gone since the window last looked
+            self._show_group(None)
+            self.status.setText(
+                f"{row.path} is no longer in the Layers panel: choose "
+                "another group.")
+            return
+        if not images:
+            self.status.setText(f"{row.path} has no images.")
+            return
+        self._scan(list(images), f"in {row.path}")
 
     def open_in_review(self):
         path = self._project_path()
@@ -1891,10 +2112,28 @@ class FindObjectsWindow(QWidget):
                 and not self._fit_pending:
             self._fit_pending = True
             QTimer.singleShot(0, self._steps_changed)
+        if watched is self.steps and event.type() == QEvent.Resize:
+            self._fit_find_row()
         return super().eventFilter(watched, event)
+
+    def _fit_find_row(self):
+        """ "sure or more" after the threshold where step 3's row has the
+        room for it with the group named in full; the row goes without
+        where it has not (a narrow window, a long name)."""
+        row, words = self._find_row, self.sure_words
+        # The steps' own width: their layout's is forgotten whenever
+        # something in it changes, until it is laid out again.
+        margins = self.steps.layout().contentsMargins()
+        room = self.steps.width() - margins.left() - margins.right()
+        need = row.sizeHint().width()
+        if words.isHidden():
+            need += words.sizeHint().width() + row.spacing()
+        if words.isHidden() != (need > room):
+            words.setVisible(need <= room)
 
     def _steps_changed(self):
         self._fit_pending = False
+        self._fit_find_row()
         self._least_width_now()
         if self.isVisible():
             self._fit_height()

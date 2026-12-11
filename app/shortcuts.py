@@ -254,8 +254,10 @@ SHORTCUT_SECTIONS = [
         ("Train", "Learn the classes from the labels: an image with any "
                   "label counts as fully labelled, the rest of it as "
                   "background (source runs with PyTorch)"),
-        ("In the Selected Group", "Look at its images nobody has labelled; "
-                                  "the proposals open in Model Review"),
+        ("Group, then Find Objects", "Choose a group of the Layers panel "
+                                     "and look at its images nobody has "
+                                     "labelled; the proposals open in "
+                                     "Model Review"),
         ("Ignore (Model Review)", "Learnt as background the next time it "
                                   "trains"),
     ]),

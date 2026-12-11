@@ -1229,6 +1229,80 @@ class LayerPanel(QWidget):
                 return False
         return True
 
+    # -- every group, for a list to choose one from (Find Objects' Group
+    #    drop-down, 2026-12-11) ------------------------------------------
+
+    def group_rows(self) -> list:
+        """Every group of the tree, top to bottom, each as (its tree path,
+        its name, how deep it is - 0 at the top - and the layers under it,
+        its groups' included)."""
+        rows = []
+
+        def walk(item: QTreeWidgetItem, above: str, depth: int) -> int:
+            layers = 0
+            for i in range(item.childCount()):
+                child = item.child(i)
+                kind = child.data(0, Qt.UserRole + 1)
+                if kind == "layer":
+                    layers += 1
+                elif kind == "group":
+                    name = child.text(0)
+                    path = f"{above}/{name}" if above else name
+                    at = len(rows)
+                    rows.append(None)       # its place: above its groups
+                    under = walk(child, path, depth + 1)
+                    rows[at] = (path, name, depth, under)
+                    layers += under
+            return layers
+
+        walk(self.tree.invisibleRootItem(), "", 0)
+        return rows
+
+    def _group_at(self, path: str) -> "QTreeWidgetItem | None":
+        """The group at a tree path (the first, of two that share it). A
+        name may hold a "/" of its own: paths are matched whole, not
+        split."""
+        def find(item: QTreeWidgetItem, above: str):
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if child.data(0, Qt.UserRole + 1) != "group":
+                    continue
+                name = child.text(0)
+                here = f"{above}/{name}" if above else name
+                if here == path:
+                    return child
+                if path.startswith(here + "/"):
+                    found = find(child, here)
+                    if found is not None:
+                        return found
+            return None
+
+        return find(self.tree.invisibleRootItem(), "") if path else None
+
+    def layers_in_group(self, path: str) -> "list[str] | None":
+        """The layer IDs under the group at a tree path, its groups'
+        included, top to bottom; None when the tree has no such group."""
+        item = self._group_at(path)
+        if item is None:
+            return None
+        layers = []
+        self._collect_all_layers(item, layers)
+        return layers
+
+    def selected_group_path(self) -> str:
+        """The tree path of the group the selection stands for: the
+        selected group, or the group of the selected image; "" when there
+        is none."""
+        selected = self.tree.selectedItems()
+        if not selected:
+            return ""
+        item = selected[0]
+        if item.data(0, Qt.UserRole + 1) == "layer":
+            item = item.parent()
+        if item is None or item.data(0, Qt.UserRole + 1) != "group":
+            return ""
+        return self._full_group_path(item)
+
     def selected_project_group_path(self) -> str:
         """The project group of the selection: the selected group, or the
         group of the selected image. "" when there is none (nothing
@@ -2486,6 +2560,18 @@ class CombinedLayerPanel(QWidget):
     def selected_project_group_path(self) -> str:
         """The project group of the selection (see the main panel's)."""
         return self.main_panel.selected_project_group_path()
+
+    def group_rows(self) -> list:
+        """Every group of the tree, top to bottom (see the main panel's)."""
+        return self.main_panel.group_rows()
+
+    def layers_in_group(self, path: str) -> "list[str] | None":
+        """The layer IDs under the group at a tree path, or None."""
+        return self.main_panel.layers_in_group(path)
+
+    def selected_group_path(self) -> str:
+        """The tree path of the selection's group, or ""."""
+        return self.main_panel.selected_group_path()
 
     def selected_group_is_bottom_level(self) -> "bool | None":
         """Check whether the selected group contains no nested sub-groups."""

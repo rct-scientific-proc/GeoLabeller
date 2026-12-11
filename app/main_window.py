@@ -79,7 +79,7 @@ from .model_review.window import ModelReviewWindow
 from .model_review.learner import checked as learning_checked
 from .confidence_review.ratings import SUGGESTED_KEY
 from .confidence_review.window import SuggestWindow
-from .detection.window import FindObjectsWindow
+from .detection.window import FindObjectsWindow, GroupRow, Groups
 from .relocate import (RelocateImagesDialog, RemoveMissingImagesDialog,
                        missing_images, silently_resolve)
 from .snippet_editor import SnippetEditor
@@ -6443,7 +6443,8 @@ class MainWindow(QMainWindow):
         if self._find_objects is None:
             window = self._find_objects = FindObjectsWindow(
                 lambda: self.project, lambda: self._project_path,
-                self._selected_group_images, self)
+                Groups(self._tree_groups, self._tree_group_images,
+                       self.layer_panel.selected_group_path), self)
             window.open_review.connect(self._open_review_file)
             window.closed.connect(self._find_objects_closed)
         self._find_objects.show()
@@ -6463,11 +6464,20 @@ class MainWindow(QMainWindow):
         if window is not None:
             window.close()          # -> _find_objects_closed
 
-    def _selected_group_images(self) -> list:
-        """The project images of the selected group (a group's sub-groups
-        included), each once."""
+    def _tree_groups(self) -> list:
+        """The Layers tree's groups, top to bottom: what Find Objects'
+        Group drop-down lists (2026-12-11, Ryan: a group chosen there, not
+        the one selected here)."""
+        return [GroupRow(*row) for row in self.layer_panel.group_rows()]
+
+    def _tree_group_images(self, path: str) -> "list | None":
+        """The project images of the group at a tree path (its sub-groups
+        included), each once; None when the tree has no such group."""
+        layers = self.layer_panel.layers_in_group(path)
+        if layers is None:
+            return None
         images, seen = [], set()
-        for layer_id in self.layer_panel.get_all_layers_in_selected_group():
+        for layer_id in layers:
             layer = self.canvas.get_layer(layer_id)
             image = (self._project_image_for(layer.file_path)
                      if layer is not None else None)
