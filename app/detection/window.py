@@ -453,7 +453,8 @@ class Panel(QMenu):
     until it has a width: the widget is given its width, and the height
     its text takes at it, each time the panel opens (fit). Inside it Tab
     goes from box to box and Enter, a value typed, closes it - a menu's
-    own keys are for its actions."""
+    own keys are for its actions - and a press between the boxes does
+    nothing: a menu would take it for a choice of its entry, and close."""
 
     def __init__(self, content: QWidget, parent=None, width: int = 0,
                  boxes: bool = True, first: "QWidget | None" = None):
@@ -465,6 +466,7 @@ class Panel(QMenu):
         self._holder = QWidgetAction(self)
         self._holder.setDefaultWidget(content)
         self.addAction(self._holder)
+        content.installEventFilter(self)
         self.setToolTipsVisible(True)
         self.aboutToShow.connect(self.fit)
 
@@ -491,6 +493,15 @@ class Panel(QMenu):
             # As by Tab: a box's value is selected, to type over.
             QTimer.singleShot(
                 0, lambda: self._first.setFocus(Qt.TabFocusReason))
+
+    def eventFilter(self, watched, event):
+        """A press on the widget that none of its boxes took stops there."""
+        if watched is self.content and event.type() in (
+                QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                QEvent.MouseButtonDblClick):
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def _in_boxes(self) -> bool:
         """The keys are in one of its boxes (its own focus: the keys of a
