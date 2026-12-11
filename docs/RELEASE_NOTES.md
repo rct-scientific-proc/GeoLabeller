@@ -2,6 +2,31 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 3.0.3 (2026-12-11) - Find Objects: drop-downs and a Group list
+
+Find Objects:
+- Step 3 has a Group drop-down and a Find Objects button, in place of Find
+  in Selected Group. Group lists the groups of the Layers panel, a group's
+  own groups set in under it, each with its number of images; a group with
+  no images is greyed. Choose one, then press Find Objects: the run looks
+  at every image of that group, and of the groups in it, that is not fully
+  labelled. The list starts at the group selected in the Layers panel, or
+  at the only group with images; otherwise it says "Choose a group" and
+  Find Objects waits for one. Ten rows show and more scroll. A group
+  renamed, moved or removed after it was chosen has to be chosen again,
+  and the window says so.
+- Each step is a row of drop-downs. Square, Classes and Second look show
+  what they are set to and open the boxes that set them; Weights and
+  Training set are menus of what can be done; Options opens the training
+  options; By class, on the detector's card, opens each class's scores. A
+  line under Train says the training set's file and the options in use, or
+  what is wrong with the file. The window is about a quarter shorter, and
+  no taller for a project of many classes.
+- On a screen too short for the window the three steps scroll, and the
+  progress bar, Stop, the status line and Close stay in view at the foot.
+- The status line names the group a run looks in: "Looking at 12 images in
+  survey/pass 1...".
+
 ## 3.0.2 (2026-12-10) - Find Objects fixes
 
 Find Objects:
