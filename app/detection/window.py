@@ -26,6 +26,11 @@ The window goes in three steps, top to bottom (laid out so, 2026-12-10):
 The work runs on a thread of its own, its progress in the bar at the foot
 with Stop beside it; the main window supplies the project, its path and
 the selected group's images, and opens Model Review.
+
+The three steps scroll when the window is shorter than they are; the bar,
+what the work said and Close stay at the foot (asked for 2026-12-10: on
+a small screen the window ran off its foot, and could not be made
+shorter). It opens as tall as the steps, no taller than the screen.
 """
 from __future__ import annotations
 
@@ -41,7 +46,8 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
                              QFileDialog, QFormLayout, QFrame, QGridLayout,
                              QHBoxLayout, QLabel, QListWidget,
                              QListWidgetItem, QProgressBar, QPushButton,
-                             QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+                             QScrollArea, QSizePolicy, QSpinBox, QStyle,
+                             QVBoxLayout, QWidget)
 
 from ..collapsible import CollapsibleSection
 from ..model_review.ledger import DEFAULT_TOLERANCE_PX
@@ -283,6 +289,41 @@ class WrappedLabel(QLabel):
             self.updateGeometry()
 
 
+class StepsArea(QScrollArea):
+    """The window's three steps, scrolling up and down when the window is
+    shorter than they are; never sideways - the window is kept as wide as
+    they need."""
+
+    def __init__(self, steps: QWidget, parent=None):
+        super().__init__(parent)
+        self.setWidget(steps)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        steps = self.widget()
+        if steps is not None:
+            hint.setWidth(max(hint.width(), steps.minimumSizeHint().width()
+                              + self.verticalScrollBar().sizeHint().width()
+                              + 2 * self.frameWidth()))
+        return hint
+
+    def lack(self) -> int:
+        """How much taller the steps are than the room they are shown in -
+        what the scroll bar is for; 0 or less when all of them are in
+        view."""
+        steps = self.widget()
+        width = self.viewport().width()
+        need = steps.heightForWidth(width) if steps.hasHeightForWidth() \
+            else -1
+        if need < 0:
+            need = steps.sizeHint().height()
+        need = max(need, steps.minimumSizeHint().height())
+        return need - self.viewport().height()
+
+
 class Worker(QThread):
     """A job - a callable taking (progress, should_stop) - on a thread of
     its own, reporting progress as (text, done, total), then the result
@@ -346,6 +387,14 @@ class FindObjectsWindow(QWidget):
         self._probing = False
         self._opening_options = False   # opened for a training set's fault
         self.card_state = UNTRAINED
+        # The height (_fit_to_contents, _fit_height): fitted when it first
+        # shows; the steps all in view, so kept as they grow, unless the
+        # user made the window shorter than they are.
+        self._fitted = False
+        self._fitting = False
+        self._in_view = True
+        self._fit_pending = False
+        self._least_width = 0
         self._build()
         self._restore()
         self._probe = QTimer(self)
@@ -369,8 +418,9 @@ class FindObjectsWindow(QWidget):
     def _wrapped(self, text: str = "", muted: bool = False) -> QLabel:
         """Text wrapped to the room there is. Its least height is a line:
         Qt's own least is the text wrapped at a narrow width, lines taller
-        than it is beside the boxes, which left gaps under it (_fit_height
-        grows the window when the text is cut short instead)."""
+        than it is beside the boxes, which left gaps under it (the steps'
+        pane gives them the height their text takes; _fit_height grows the
+        window when the foot's is cut short)."""
         label = WrappedLabel(text)
         label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -405,7 +455,15 @@ class FindObjectsWindow(QWidget):
         self._muted_colour = muted_colour(self)
         self._name_width = self.fontMetrics().horizontalAdvance(
             "Hard negatives") + 12
-        layout = QVBoxLayout(self)
+        # The steps in a pane that scrolls, its bar at the window's edge;
+        # the foot under it stays.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        margin = self.style().pixelMetric(QStyle.PM_LayoutLeftMargin)
+        self.steps = QWidget()
+        layout = QVBoxLayout(self.steps)
+        layout.setContentsMargins(margin, margin, margin, margin // 2)
         layout.setSpacing(6)
         self.torch_label = self._wrapped("Looking for PyTorch...", muted=True)
         layout.addWidget(self.torch_label)
@@ -530,12 +588,19 @@ class FindObjectsWindow(QWidget):
         rform.addRow("", buttons)
         # Spare height below, not spread between the rows above.
         layout.addStretch(1)
+        self.body = StepsArea(self.steps)
+        self.steps.installEventFilter(self)
+        outer.addWidget(self.body, 1)
 
         # The work: its bar with Stop at the end, what it said, Close.
         rule = QFrame()
         rule.setFrameShape(QFrame.HLine)
         rule.setFrameShadow(QFrame.Sunken)
-        layout.addWidget(rule)
+        outer.addWidget(rule)
+        layout = QVBoxLayout()
+        layout.setContentsMargins(margin, margin // 2, margin, margin)
+        layout.setSpacing(6)
+        outer.addLayout(layout)
         work = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
@@ -1444,6 +1509,9 @@ class FindObjectsWindow(QWidget):
         self._closing = False
         super().showEvent(event)
         self.refresh()
+        if not self._fitted:            # opening: as tall as its steps
+            self._fitted = True
+            self._fit_to_contents()
 
     def event(self, event):
         handled = super().event(event)
@@ -1451,44 +1519,85 @@ class FindObjectsWindow(QWidget):
             self._fit_height()
         return handled
 
-    def _fit_height(self):
-        """Grow the window when its wrapped text is cut short - the
-        training set's description and the test split's scores take more
-        lines than it opened with. Never shrinks it, never past the
-        screen.
+    def eventFilter(self, watched, event):
+        """The steps' height changed (the card after a training, the
+        training set's account): the window is fitted on the next pass,
+        once for however many changes."""
+        if watched is self.steps and event.type() == QEvent.LayoutRequest \
+                and not self._fit_pending:
+            self._fit_pending = True
+            QTimer.singleShot(0, self._steps_changed)
+        return super().eventFilter(watched, event)
 
-        By what the labels lack less what others have spare: a short
-        window's form shares its height out unevenly (one label more than
-        its text, another less), and growing by the whole lack left gaps
-        once the form shared again. In steps, until nothing is cut."""
-        labels = [label for label in (self.torch_label, self.hint,
-                                      self.set_label, self.card_details,
-                                      self.card_note, self.card_scored_on,
-                                      self.status)
-                  if label.isVisible()]
-        for _ in range(12):
-            gaps = [label.heightForWidth(label.width()) - label.height()
-                    for label in labels]
-            if max(gaps, default=0) <= 0:
-                return
-            need = min(self.height() + max(sum(gaps), FIT_STEP),
-                       self._room())
-            if need <= self.height():
-                return
-            self.resize(self.width(), need)
+    def _steps_changed(self):
+        self._fit_pending = False
+        self._least_width_now()
+        if self.isVisible():
+            self._fit_height()
+
+    def _least_width_now(self):
+        """The window at least as wide as the steps need, now: the height
+        their text takes is measured at the width the window will have."""
+        least = self.body.minimumSizeHint().width()
+        if least != self._least_width:
+            self._least_width = least
+            self.body.updateGeometry()
+            self.layout().activate()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._fitted and not self._fitting \
+                and event.size().height() != event.oldSize().height():
+            # A height the user chose: the window follows the steps while
+            # they are all in view in it; made shorter, it is left so. (Qt
+            # widening it to its least width is not a choice of height.)
+            self._in_view = self.body.lack() <= 0
+
+    def _fit_height(self):
+        """Grow the window to show what it holds; never shrink it, never
+        past the screen.
+
+        What the work said, at the foot, is never cut short: the window
+        grows by what it lacks. The steps scroll; while all of them are in
+        view they are kept so as they grow (the card after a training, the
+        training set's account), but a window the user made shorter than
+        them is left as it is.
+
+        In steps, until nothing is cut: a short window's layout shares its
+        height out unevenly, and growing by the whole lack at once left
+        gaps once it shared again."""
+        self._fitting = True
+        try:
+            for _ in range(12):
+                lack = max(self.status.heightForWidth(self.status.width())
+                           - self.status.height(), 0)
+                if self._in_view:
+                    lack += max(self.body.lack(), 0)
+                if lack <= 0:
+                    return
+                need = min(self.height() + max(lack, FIT_STEP), self._room())
+                if need <= self.height():
+                    return
+                self.resize(self.width(), need)
+        finally:
+            self._fitting = False
 
     def _fit_to_contents(self):
-        """As tall as what it holds - the options opened or folded - and
-        no taller than the screen; lifted where it would run off its
-        foot."""
-        layout = self.layout()
-        layout.activate()
-        need = (layout.totalHeightForWidth(self.width())
-                if layout.hasHeightForWidth() else -1)
-        if need < 0:
-            need = self.sizeHint().height()
-        need = min(max(need, self.minimumSizeHint().height()), self._room())
-        self.resize(self.width(), need)
+        """As tall as what it holds - when it opens, and when the options
+        open or fold - and no taller than the screen (the steps scroll in
+        what there is); lifted where it would run off its foot."""
+        self._fitting = True
+        try:
+            self._least_width_now()
+            for _ in range(4):
+                need = min(max(self.height() + self.body.lack(),
+                               self.minimumHeight()), self._room())
+                if need == self.height():
+                    break
+                self.resize(self.width(), need)
+        finally:
+            self._fitting = False
+        self._in_view = True
         screen = self.screen()
         if screen is not None:
             room = screen.availableGeometry()
