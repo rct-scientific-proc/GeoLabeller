@@ -11,11 +11,15 @@ per-object masks, and export training data as HDF5 or GeoTIFF crops.
 [latest GitHub release](../../releases/latest),
 `GeoLabeller-X.Y.Z-win64.msi`. It upgrades an existing install in place.
 
-From 3.0.0 a release page also carries `GeoLabeller-Slim-X.Y.Z-win64.msi`:
-GeoLabeller Slim, the same tool written in C++, smaller and needing no
-Python. It is a separate program, installed beside this one, that opens
-the same project files. It is not free software and its source is not in
-this repository; its licence is shown by its installer.
+[GeoLabeller Slim](https://github.com/rct-scientific-proc/GeoLabeller-cpp)
+is the same tool written in C++, smaller and needing no Python. It is a
+separate program, installed beside this one, that opens the same project
+files. It is free software too (GPL-3.0-or-later), with a repository and a
+[release page](https://github.com/rct-scientific-proc/GeoLabeller-cpp/releases)
+of its own. The releases 3.0.0 to 3.0.3 here also carry its installer of
+that version, `GeoLabeller-Slim-X.Y.Z-win64.msi`, from when the two were
+released together; those four are under the licence agreement their
+installer shows, not the GPL.
 
 **From source** (any platform):
 
