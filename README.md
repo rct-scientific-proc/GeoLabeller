@@ -134,7 +134,9 @@ GeoLabeller can then skip GDAL's per-file directory scan.
   groups). Bulk imports read only headers — pixels load on demand.
 - Layer panel: hierarchical groups with drag-and-drop, tristate group
   checkboxes that mirror their layers, preload/free per group, per-group
-  **location tags** (right-click → Set Location…).
+  **location tags** (right-click → Set Location…), and per-group
+  **train / validate / test sets** (right-click → Train / Validate / Test)
+  kept in the project for software that trains on its labels.
 - Projects with 10k+ images reopen in seconds: layer geometry is rebuilt
   from metadata stored in the project, with zero file reads.
 - A project copied to another machine alongside its imagery relocates every

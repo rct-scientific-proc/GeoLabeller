@@ -14,6 +14,7 @@ from pyproj import Geod, Transformer
 from rasterio.crs import CRS
 
 from .debug_log import debug
+from . import group_splits as _group_splits
 from .display_settings import settings_from_project_data
 from .identity import valid_attribution
 from .model_review.ledger import verdicts_from_project_data
@@ -1230,6 +1231,12 @@ class LabelProject:
     # that set their own; sub-groups inherit (display_settings.resolve).
     display_settings: dict = field(default_factory=dict)
 
+    # Which set each group's images are for - "train", "validate" or
+    # "test" - by project group path (format 5.4): only groups that say
+    # something of their own; sub-groups inherit (group_splits.resolve).
+    # For the software that trains on the project's labels.
+    group_splits: dict = field(default_factory=dict)
+
     # Model Review's memory as projects of formats 5.0 to 5.2 kept it
     # (app/model_review/ledger.py): one Verdict per chip of the model
     # team's mistakes that a person looked at. The window moves each
@@ -1684,7 +1691,7 @@ class LabelProject:
         return {
             # Single-digit minors only ("4.0" came after "3.9", never
             # "3.10"): the ICD pins readers to STRING comparison.
-            "version": "5.3",
+            "version": "5.4",
             # Copied, not referenced: the recovery snapshot is handed to a
             # background writer and the user carries on editing meanwhile.
             # The image and waypoint entries are freshly built dictionaries,
@@ -1707,10 +1714,15 @@ class LabelProject:
                 group: settings.to_dict()
                 for group, settings in sorted(self.display_settings.items())}}
                if self.display_settings else {}),
+            # Train / validate / test by group, added at 5.4: likewise
+            # only groups that say something of their own.
+            **({"group_splits":
+                _group_splits.to_project_data(self.group_splits)}
+               if self.group_splits else {}),
             # Model Review verdicts of 5.0 to 5.2 not yet moved into their
             # review file: written back until they are (3.0.0; 2.9.4 to
             # 2.11.7 dropped them at the first save). Where 5.2 wrote
-            # them, so the format stays 5.3: a reader of 5.0 and later
+            # them, so the format stayed 5.3: a reader of 5.0 and later
             # knows the key, and 2.9.4 and later read it to move it.
             **({"model_review": [v.to_dict() for v in self.model_review]}
                if self.model_review else {}),
@@ -1828,6 +1840,9 @@ class LabelProject:
         # Display settings arrived in 4.6, likewise.
         project.display_settings = read("display_settings",
                                         settings_from_project_data)
+        # Train / validate / test by group arrived in 5.4, likewise.
+        project.group_splits = _group_splits.from_project_data(
+            get("group_splits"))
         # Model Review verdicts of 5.0 to 5.2 not yet moved into the
         # review file they belong to (2.9.4): kept, and written back,
         # until they are (3.0.0).
@@ -1852,7 +1867,7 @@ class LabelProject:
         if not isinstance(version, str):
             # Compared as text below; a number guessed into text could
             # send a current file down the 1.0 branch, where it is empty.
-            _refuse(top, "version", version, 'text such as "5.3"')
+            _refuse(top, "version", version, 'text such as "5.4"')
 
         if version >= "2.0":
             # Image-centric format (2.0 and later)
@@ -2019,6 +2034,9 @@ def combine_projects(project1: "LabelProject",
     # groups the first never set.
     combined.display_settings = {**project2.display_settings,
                                  **project1.display_settings}
+    # Train / validate / test by group, the same way.
+    combined.group_splits = {**project2.group_splits,
+                             **project1.group_splits}
     # Both projects' review memories: every verdict either gave. The
     # second's entries name the labels they made by id, and those ids
     # were shifted above: left as written, a later re-review of such a

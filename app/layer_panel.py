@@ -4,11 +4,13 @@ import time
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTreeWidget, QTreeWidgetItem,
     QMenu, QInputDialog, QMessageBox, QStyle, QApplication,
-    QLabel, QSplitter, QCheckBox, QPushButton
+    QLabel, QSplitter, QCheckBox, QPushButton, QActionGroup,
+    QStyledItemDelegate
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 
+from . import group_splits
 from .collapsible import CollapsibleSection
 from .debug_log import debug
 from .labels import canonical_path
@@ -67,6 +69,24 @@ class LayerTreeWidget(QTreeWidget):
         self.items_reordered.emit()
 
 
+class _GroupTagDelegate(QStyledItemDelegate):
+    """Draws a group's row with the set it is for after its name:
+    "survey_a  [Train]".
+
+    Drawn, not written into the item: a group's text is its name, and
+    every group path in the panel is put together from those names."""
+
+    def __init__(self, panel):
+        super().__init__(panel.tree)
+        self._panel = panel
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        tag = self._panel.group_tag(self._panel.tree.itemFromIndex(index))
+        if tag:
+            option.text = f"{option.text}  [{tag}]"
+
+
 class LayerPanel(QWidget):
     """Panel for managing layers and groups."""
 
@@ -114,6 +134,11 @@ class LayerPanel(QWidget):
     # Right-click a group > Display Settings...: the PROJECT group path.
     group_display_requested = pyqtSignal(str)
 
+    # Right-click a group > Train / Validate / Test: the PROJECT group
+    # path and the set picked - "train", "validate", "test" or "none"
+    # (group_splits.CHOICES).
+    group_split_requested = pyqtSignal(str, str)
+
     # Batch progress signals for group toggle operations
     batch_visibility_started = pyqtSignal(int)  # total items to process
     batch_visibility_progress = pyqtSignal(int)  # current progress
@@ -142,6 +167,11 @@ class LayerPanel(QWidget):
         # the project the panel cannot see), or None when no prompt is
         # needed (a single unlabelled image). Unset, a generic prompt runs.
         self.removal_describer = None
+        # MainWindow supplies this too: given a PROJECT group path it
+        # returns (set, the group that gives it) as group_splits.resolve
+        # does - what the group's row is tagged with and its menu ticks.
+        # Unset, no group is in a set.
+        self.split_resolver = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -159,6 +189,9 @@ class LayerPanel(QWidget):
         # Optimize tree widget for large datasets
         # Faster scrolling with many items
         self.tree.setUniformRowHeights(True)
+        # A group's train / validate / test set, shown after its name.
+        self._tag_delegate = _GroupTagDelegate(self)
+        self.tree.setItemDelegate(self._tag_delegate)
 
         # Connect signals
         self.tree.itemChanged.connect(self._on_item_changed)
@@ -759,6 +792,7 @@ class LayerPanel(QWidget):
                     display_action.triggered.connect(
                         lambda _=False, p=display_paths[0]:
                             self.group_display_requested.emit(p))
+                    self._add_split_menu(menu, display_paths[0])
 
                 menu.addSeparator()
                 preload_action = menu.addAction("Preload Group")
@@ -774,6 +808,56 @@ class LayerPanel(QWidget):
             remove_action.triggered.connect(lambda: self._remove_item(item))
 
         menu.exec_(self.tree.mapToGlobal(position))
+
+    def _add_split_menu(self, menu: QMenu, group_path: str) -> QMenu:
+        """Right-click a group > Train / Validate / Test: the set the
+        group's images are for, ticked; a click gives it another.
+
+        The tick is on what applies to the group, its own choice or the
+        one it takes from a group above it - which the last line then
+        names."""
+        current, source = group_splits.NONE, ""
+        if self.split_resolver is not None:
+            found, source = self.split_resolver(group_path)
+            if found in group_splits.SPLITS:
+                current = found
+        submenu = menu.addMenu("Train / Validate / Test")
+        submenu.menuAction().setToolTip(
+            "Which set this group's images are for when a classifier is "
+            "trained on the project. Stored in the project for the "
+            "training software; sub-groups follow unless given their own.")
+        choices = QActionGroup(submenu)
+        for split in group_splits.CHOICES:
+            if split == group_splits.NONE:
+                submenu.addSeparator()
+            action = submenu.addAction(group_splits.TITLES[split])
+            action.setCheckable(True)
+            action.setChecked(split == current)
+            choices.addAction(action)
+            action.triggered.connect(
+                lambda _=False, p=group_path, s=split:
+                    self.group_split_requested.emit(p, s))
+        if current != group_splits.NONE and source != group_path:
+            submenu.addSeparator()
+            note = submenu.addAction(f'Set by "{source}"')
+            note.setEnabled(False)
+        return submenu
+
+    def group_tag(self, item: "QTreeWidgetItem | None") -> str:
+        """The set a GROUP row is for, as its row says it ("Train"); ""
+        for a group in no set, a layer row and the Non-Georeferenced
+        root (which names no project group, so nothing gives it a set)."""
+        if (item is None or self.split_resolver is None
+                or item.data(0, Qt.UserRole + 1) != "group"):
+            return ""
+        split, _source = self.split_resolver(
+            self._project_group(self._full_group_path(item)))
+        return (group_splits.TITLES[split]
+                if split in group_splits.SPLITS else "")
+
+    def refresh_group_splits(self):
+        """A group was given another set: draw the rows again."""
+        self.tree.viewport().update()
 
     def _create_group(self):
         """Create a new group via dialog."""
@@ -2255,6 +2339,9 @@ class CombinedLayerPanel(QWidget):
     group_location_edit_requested = pyqtSignal(str, list)
     # Right-click a group > Display Settings...
     group_display_requested = pyqtSignal(str)
+    # Right-click a group > Train / Validate / Test: project group path,
+    # the set picked
+    group_split_requested = pyqtSignal(str, str)
 
     # Batch progress signals
     batch_visibility_started = pyqtSignal(int)  # total items
@@ -2373,6 +2460,8 @@ class CombinedLayerPanel(QWidget):
             self.group_location_edit_requested)
         self.main_panel.group_display_requested.connect(
             self.group_display_requested)
+        self.main_panel.group_split_requested.connect(
+            self.group_split_requested)
 
         # Forward signals from labeled panel
         self.labeled_panel.layer_visibility_changed.connect(
@@ -2560,6 +2649,10 @@ class CombinedLayerPanel(QWidget):
     def selected_project_group_path(self) -> str:
         """The project group of the selection (see the main panel's)."""
         return self.main_panel.selected_project_group_path()
+
+    def refresh_group_splits(self):
+        """A group was given another train / validate / test set."""
+        self.main_panel.refresh_group_splits()
 
     def group_rows(self) -> list:
         """Every group of the tree, top to bottom (see the main panel's)."""

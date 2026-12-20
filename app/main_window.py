@@ -65,9 +65,9 @@ from .h5_export import (EXAMPLES_ALL, EXAMPLES_OBJECT,
                         save_last_options)
 from .debug_log import debug, debug_log, DebugConsole
 from .shortcuts import SHIFTED_DIGITS, ShortcutsDialog
-from . import (display_settings, duplicates, gdal_config, identity,
-               kml_export, known_objects, recent, reseat, settings_scope,
-               waypoint_io)
+from . import (display_settings, duplicates, gdal_config, group_splits,
+               identity, kml_export, known_objects, recent, reseat,
+               settings_scope, waypoint_io)
 from .about import AboutDialog
 from .release_notes import ReleaseNotesDialog
 from .history import EditHistory
@@ -786,6 +786,11 @@ class MainWindow(QMainWindow):
         display_settings.set_resolver(self._display_for_image)
         self.layer_panel.group_display_requested.connect(
             self._open_display_settings)
+        # Train / validate / test by group: the panel asks the project
+        # which set a group is in, and reports the one picked.
+        self.layer_panel.main_panel.split_resolver = self._group_split
+        self.layer_panel.group_split_requested.connect(
+            self._set_group_split)
         # The batch signal carries the file paths (the canvas has already
         # dropped its layers by then): delete the images and their labels
         # from the PROJECT and refresh everything that listed them.
@@ -4275,6 +4280,27 @@ class MainWindow(QMainWindow):
         self._mark_unsaved()
         self._after_display_change()
 
+    def _group_split(self, group_path: str) -> tuple:
+        """The panel's question: the set a group is in, and the group
+        that says so (group_splits.resolve)."""
+        return group_splits.resolve(self.project.group_splits, group_path)
+
+    def _set_group_split(self, group_path: str, split: str):
+        """Right-click a group > Train / Validate / Test: the group's
+        images, sub-groups included, are for that set from now on.
+
+        Kept in the project for the software that trains on its labels
+        (format 5.4). Like a group's Display Settings it is the group's,
+        not a label's, and is not a step of the undo history: the menu
+        takes it back."""
+        if not group_splits.set_split(self.project.group_splits,
+                                      group_path, split):
+            return
+        self._mark_unsaved()
+        self.layer_panel.refresh_group_splits()
+        self.statusBar.showMessage(
+            group_splits.describe(group_path, split), 5000)
+
     def _after_display_change(self):
         self.canvas.refresh_display()
         if self.snippet_panel.isVisible():
@@ -5374,14 +5400,19 @@ class MainWindow(QMainWindow):
         # A group's Display Settings go with it - once no image is left
         # under it. One the tree shows elsewhere stays in the project
         # (hunt M15, 2.10.2), and goes on being drawn as it was.
-        dropped = [key for key in self.project.display_settings
-                   if any(key == g or key.startswith(g + "/")
-                          for g in group_paths)
-                   and not self._images_in_group(key)]
-        for key in dropped:
-            del self.project.display_settings[key]
+        # Its train / validate / test set goes the same way.
+        dropped = False
+        for by_group in (self.project.display_settings,
+                         self.project.group_splits):
+            for key in [key for key in by_group
+                        if any(key == g or key.startswith(g + "/")
+                               for g in group_paths)
+                        and not self._images_in_group(key)]:
+                del by_group[key]
+                dropped = True
         if dropped:
             self._mark_unsaved()
+            self.layer_panel.refresh_group_splits()
         if images:
             self._after_project_removal(removed_images, removed_labels)
 
@@ -8896,12 +8927,16 @@ class MainWindow(QMainWindow):
                     self.layer_panel.has_layer_for(image.path):
                 image.group = target
                 changed = True
-        if display_settings.move_groups(
-                self.project.display_settings, moves,
-                still_filed=self._images_in_group):
-            changed = True
+        # What is kept by group path: the Display Settings, and the
+        # train / validate / test sets.
+        for by_group in (self.project.display_settings,
+                         self.project.group_splits):
+            if display_settings.move_groups(
+                    by_group, moves, still_filed=self._images_in_group):
+                changed = True
         if changed:
             self._mark_unsaved()
+        self.layer_panel.refresh_group_splits()
 
     def _show_shortcuts(self):
         """Show the keyboard shortcut reference."""
