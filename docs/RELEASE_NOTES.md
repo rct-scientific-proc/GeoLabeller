@@ -2,6 +2,33 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 3.1.0 (2026-12-19) - Train, validate and test sets by group
+
+Train / Validate / Test:
+- Right-click a group in the Layers panel > Train / Validate / Test, and
+  pick Train, Validate, Test or None: the set the group's images are for
+  when a classifier is trained on the project's labels. The tick is on the
+  set the group is in, and the group's row ends with it: survey [Train].
+- The groups inside a group are in the same set. One of them can be given
+  another set of its own, or None to be in no set while the group above it
+  is in one. While it only follows the group above, its menu names that
+  group: Set by "survey".
+- A set goes with its group when the group is dragged elsewhere in the
+  panel, and is dropped when the group is removed. Combine Projects keeps
+  the first project's set where both give a group one. Giving a set is not
+  a step of Undo; the menu changes it back.
+- The sets are saved in the project file, where the training software
+  reads them: a new group_splits field, group path to "train", "validate",
+  "test" or "none". The ICD describes it (section 3.13) and prints a short
+  reader. A ground truth export carries it too. The HDF5 export is
+  unchanged and still asks for the split of its own batch.
+
+Project file:
+- The format is now 5.4. Older projects open as before. A project saved by
+  this version still opens in GeoLabeller 3.0.3 and earlier, which do not
+  know the sets and leave them out when they save. GeoLabeller Slim needs
+  its 3.1.0 to open it.
+
 ## 3.0.3 (2026-12-11) - Find Objects: drop-downs and a Group list
 
 Find Objects:
