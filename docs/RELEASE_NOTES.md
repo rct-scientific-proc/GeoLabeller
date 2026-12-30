@@ -2,6 +2,13 @@
 
 Newest first. Each release's notes are the message of its release tag on GitHub.
 
+## 3.1.1 (2026-12-29) - Built with Python 3.14.11
+
+The installer is built with Python 3.14.11, the current bug-fix release of
+the Python GeoLabeller runs on; 3.1.0 was built with 3.14.10. GeoLabeller
+itself is unchanged: it works as 3.1.0 does, and project files and exports
+are the same.
+
 ## 3.1.0 (2026-12-19) - Train, validate and test sets by group
 
 Train / Validate / Test:

@@ -7,7 +7,7 @@ repository README); there is no Linux build script.
 
 ## Prerequisites
 
-1. **Python 3.10+** with pip. The release workflow pins 3.14.10, the
+1. **Python 3.10+** with pip. The release workflow pins 3.14.11, the
    version the test suite runs on (to the bug-fix release), so the
    installer ships what was tested.
 2. **The .NET SDK**, for the WiX toolset (installed on first use by the script).
